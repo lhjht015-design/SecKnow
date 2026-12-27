@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = Field(default=8765, ge=1024, le=65535)
     workers: int = Field(default=1, ge=1, le=4)
+    embedded_worker: bool = True
     max_upload_mb: int = Field(default=256, ge=1, le=2048)
     max_pages: int = Field(default=5000, ge=1)
     chunk_size: int = Field(default=480, ge=128, le=1024)

@@ -136,6 +136,10 @@ class IngestionPipeline:
         sources: Sequence[str],
         job_lease: tuple[str, str] | None,
     ) -> tuple[IngestionResult, ...]:
+        def report_stage(stage: str) -> None:
+            if job_lease:
+                self.store.update_job(job_lease[0], stage=stage, owner=job_lease[1])
+
         base = self.store.index_base(sources)
         candidate_chunks = (*base.chunks, *(chunk for item in batch for chunk in item.chunks))
         candidate_symbols = (*base.symbols, *(symbol for item in batch for symbol in item.symbols))
@@ -150,6 +154,7 @@ class IngestionPipeline:
             if not self.encoder.available:
                 warning_list.append("BGE-M3 未安装，跳过语义边与向量写入")
             else:
+                report_stage("embedding")
                 try:
                     dense, sparse = self.encoder.encode(
                         [chunk.text for chunk in candidate_chunks]
@@ -157,6 +162,7 @@ class IngestionPipeline:
                 except (RuntimeError, FileNotFoundError, MemoryError, OSError, ValueError) as error:
                     warning_list.append(f"BGE-M3 编码降级：{type(error).__name__}")
 
+        report_stage("graph")
         graph = KnowledgeGraph(self.entity_extractor)
         graph.build(candidate_chunks, candidate_symbols)
         if dense is not None:
@@ -173,6 +179,20 @@ class IngestionPipeline:
             graph_path = Path(staging) / "graph.json.gz"
             graph_version = graph.save(graph_path)
             graph_path.replace(graph_dir / f"{graph_version}.json.gz")
+
+        report_stage("publishing")
+        if dense is not None:
+            # LocalDenseStore follows the TF-IDF pointer. Finish the matching file
+            # before that pointer can become visible to a concurrent search.
+            try:
+                directory = self.settings.data_root / "dense"
+                directory.mkdir(parents=True, exist_ok=True)
+                with TemporaryDirectory(dir=directory) as staging:
+                    snapshot = Path(staging) / "dense.npz"
+                    np.savez(snapshot, chunk_ids=np.asarray(tfidf.chunk_ids), matrix=dense)
+                    snapshot.replace(directory / f"{tfidf_version}.npz")
+            except OSError as error:
+                warning_list.append(f"本地向量索引写入失败：{type(error).__name__}")
 
         self.store.publish_batch(
             batch,
@@ -263,8 +283,13 @@ class IngestionPipeline:
             )
             return extractor.to_elements(document, extractor.extract(document))
         if document.format is DocumentFormat.DOCX:
+            if document.relative_path.startswith("uploads/"):
+                return parse_docx(document)
             return self._prefer_unstructured(document, parse_docx)
         if document.format is DocumentFormat.MARKDOWN:
+            if document.relative_path.startswith("uploads/"):
+                # Preserve heading paths, fenced code and indentation in uploaded notes.
+                return parse_markdown(document)
             return self._prefer_unstructured(document, parse_markdown)
         if document.format in {DocumentFormat.TEXT, DocumentFormat.PYTHON}:
             return parse_plain(document)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import re
 from pathlib import Path
 
@@ -15,6 +16,14 @@ FENCE = re.compile(r"^\s*```([A-Za-z0-9_+.-]*)\s*$")
 
 def decode_text(path: Path) -> str:
     payload = path.read_bytes()
+    if payload.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        return payload.decode("utf-32")
+    if payload.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return payload.decode("utf-16")
+    try:
+        return payload.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
     match = from_bytes(payload).best()
     if match is None:
         return payload.decode("utf-8", errors="replace")

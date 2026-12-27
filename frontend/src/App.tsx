@@ -252,9 +252,6 @@ function App() {
               </button>
             )
           })}
-          <a href="/notes" className="nav-item notes-entry" aria-label="班级笔记">
-            <BookOpen size={18} /><span>班级笔记</span>
-          </a>
         </nav>
 
         <div className="sidebar-spacer" />
@@ -327,7 +324,7 @@ function App() {
             />
           )}
           {view === 'chain' && <ChainView />}
-          {view === 'sources' && <SourcesView />}
+          {view === 'sources' && <SourcesView onSearch={() => setView('search')} />}
           {view === 'settings' && (
             <SettingsView
               mode={mode}
@@ -1052,8 +1049,7 @@ function EvidenceCard({
   const [continuationLoading, setContinuationLoading] = useState(false)
   const citation = hit.chunk.citation
   const location = formatLocation(citation)
-  const shared = hit.channels.class_notes !== undefined
-  const note = hit.channels.study !== undefined || shared
+  const note = hit.channels.study !== undefined
   const channels = Object.entries(hit.channels).sort((left, right) => right[1] - left[1])
   const previewUrl = pagePreviewUrl(citation)
   const terms = useMemo(() => queryTerms(query), [query])
@@ -1099,7 +1095,7 @@ function EvidenceCard({
           <span className="citation-meta">
             <BookOpen size={13} />
             <span className="citation-path" title={citation.relative_path ?? undefined}>
-              {citation.relative_path ?? (shared ? '班级笔记' : note ? 'SecKnow' : '文档位置未标注')}
+              {citation.relative_path?.replace(/^uploads\/[a-f0-9]{64}-/, 'uploads/') ?? (note ? 'SecKnow' : '文档位置未标注')}
             </span>
             {location && location !== citation.relative_path && (
               <>
@@ -1114,13 +1110,7 @@ function EvidenceCard({
           <strong>{formatScore(hit.score)}</strong>
         </div>
       </header>
-      {shared ? (
-        <div className={expanded || hit.chunk.text.length <= 320 ? 'evidence-body class-quote' : 'evidence-body class-quote collapsed'}>
-          {hit.chunk.text}
-        </div>
-      ) : (
-        <EvidenceText text={displayText} expanded={expanded} terms={terms} citation={citation} />
-      )}
+      <EvidenceText text={displayText} expanded={expanded} terms={terms} citation={citation} />
       {mayContinue && (
         <div className="evidence-continuation">
           {continuation ? (
@@ -1155,7 +1145,7 @@ function EvidenceCard({
         <div className="channel-list" aria-label="召回通道">
           {channels.length ? (
             channels.slice(0, 4).map(([name, score]) => (
-              <span key={name}>{name === 'study' ? '学习笔记' : name === 'class_notes' ? '同学投稿' : name}<b>{formatScore(score)}</b></span>
+              <span key={name}>{name === 'study' ? '学习笔记' : name}<b>{formatScore(score)}</b></span>
             ))
           ) : (
             <span>evidence</span>
@@ -1248,7 +1238,38 @@ function MiniGraph({ graph, seedId }: { graph: GraphResponse; seedId: string }) 
   )
 }
 
-function SourcesView() {
+function pendingJob(jobId: string): IndexJob {
+  return { job_id: jobId, status: 'queued', progress: 0, stage: null, error: null }
+}
+
+const importStages: Record<string, string> = {
+  indexing: '正在更新全文索引…',
+  embedding: '正在生成语义向量…',
+  graph: '正在更新文档关联…',
+  publishing: '正在保存索引…',
+}
+
+function importFeedback(job: IndexJob | null, pollError: boolean, searchable: boolean) {
+  if (pollError) return '暂时无法读取入库进度。'
+  switch (job?.status) {
+    case 'failed': return '入库失败，请检查文件。'
+    case 'queued': return '任务已排队，等待处理。'
+    case 'running': return importStages[job.stage ?? ''] ?? '正在解析文档…'
+    case 'succeeded': return job.error ? '部分文件已入库，其余文件处理失败。' : '入库完成，可以检索了。'
+    default: return searchable ? '所选文件已在知识库中。' : ''
+  }
+}
+
+function rememberJob(id: string | null) {
+  try {
+    if (id) sessionStorage.setItem('secknow.indexJob', id)
+    else sessionStorage.removeItem('secknow.indexJob')
+  } catch {
+    // A browser that disables storage can still poll the current upload.
+  }
+}
+
+function SourcesView({ onSearch }: { onSearch: () => void }) {
   const [sources, setSources] = useState<GovernedSource[]>([])
   const [documents, setDocuments] = useState<DocumentSummary[]>([])
   const [selectedDocumentId, setSelectedDocumentId] = useState('')
@@ -1257,9 +1278,15 @@ function SourcesView() {
   const [auditLoading, setAuditLoading] = useState(true)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [job, setJob] = useState<IndexJob | null>(null)
+  const [job, setJob] = useState<IndexJob | null>(() => {
+    try {
+      const id = sessionStorage.getItem('secknow.indexJob')
+      return id ? pendingJob(id) : null
+    } catch { return null }
+  })
   const [uploading, setUploading] = useState(false)
-  const [uploadNotice, setUploadNotice] = useState<string | null>(null)
+  const [duplicates, setDuplicates] = useState(0)
+  const [pollError, setPollError] = useState(false)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -1279,20 +1306,25 @@ function SourcesView() {
 
   useEffect(() => {
     if (!job || !['queued', 'running'].includes(job.status)) return
+    if (pollError) return
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
       fetchJob(job.job_id, controller.signal)
-        .then(setJob)
+        .then(next => {
+          if (controller.signal.aborted) return
+          if (!['queued', 'running'].includes(next.status)) rememberJob(null)
+          setJob(next)
+        })
         .catch((reason: unknown) => {
           if (reason instanceof DOMException && reason.name === 'AbortError') return
-          setError(reason instanceof Error ? reason.message : '索引作业状态读取失败。')
+          setPollError(true)
         })
     }, 1000)
     return () => {
       controller.abort()
       window.clearTimeout(timer)
     }
-  }, [job])
+  }, [job, pollError])
 
   useEffect(() => {
     if (job?.status !== 'succeeded') return
@@ -1307,7 +1339,7 @@ function SourcesView() {
         setError(reason instanceof Error ? reason.message : '已完成索引，但文档状态刷新失败。')
       })
     return () => controller.abort()
-  }, [job?.status])
+  }, [job?.status, job?.job_id])
 
   useEffect(() => {
     if (!selectedDocumentId) return
@@ -1349,8 +1381,12 @@ function SourcesView() {
 
   const startIndex = async () => {
     setError(null)
+    setDuplicates(0)
+    setPollError(false)
     try {
-      setJob(await enqueueIndex())
+      const next = await enqueueIndex()
+      rememberJob(next.job_id)
+      setJob(next)
     } catch (reason: unknown) {
       setError(reason instanceof Error ? reason.message : '索引作业创建失败。')
     }
@@ -1360,12 +1396,19 @@ function SourcesView() {
     event.target.value = ''
     if (!selected.length) return
     setUploading(true)
-    setUploadNotice(null)
+    setDuplicates(0)
+    setPollError(false)
+    setJob(null)
     setError(null)
     try {
       const result = await uploadDocuments(selected)
-      if (result.job_id) setJob(await fetchJob(result.job_id))
-      setUploadNotice(`已接收 ${result.files.length} 个文件，等待索引 worker 处理。`)
+      setDuplicates(result.duplicates)
+      rememberJob(result.job_id)
+      if (result.job_id) {
+        setJob(pendingJob(result.job_id))
+      } else if (result.status !== 'indexed') {
+        setError('文件已保存，请点击增量索引完成入库。')
+      }
     } catch (reason: unknown) {
       setError(reason instanceof Error ? reason.message : '文件上传失败。')
     } finally {
@@ -1376,7 +1419,9 @@ function SourcesView() {
   const activeDocumentCount = documents.filter((document) => document.active).length
   const quarantinedSources = sources.filter((source) => source.risk_state === 'quarantine')
   const publishedCount = sources.filter((source) => source.current_snapshot).length
-  const indexing = job && ['queued', 'running'].includes(job.status)
+  const indexing = job && ['queued', 'running'].includes(job.status) && !pollError
+  const searchable = job?.status === 'succeeded' || (!job && duplicates > 0 && !error)
+  const feedback = importFeedback(job, pollError, searchable)
 
   return (
     <div className="section-page sources-page">
@@ -1396,23 +1441,31 @@ function SourcesView() {
             <span className="source-state local"><span /> LOCAL CORPUS</span>
           </header>
           <h2>本地安全资料库</h2>
-          <p>PDF、DOCX、Markdown、TXT 与 Python 源码按原始位置建立可追溯引用。</p>
+          <p>上传 PDF、DOCX、MD、PY、TXT 或 TEXT，系统会自动解析、去重并建立索引。</p>
           <ul>
-            <li><Check size={14} /> 已索引 {activeDocumentCount} 本；已审计 {documents.length} 本</li>
+            <li><Check size={14} /> 已索引 {activeDocumentCount} 份文档，共 {documents.length} 份</li>
             <li><Check size={14} /> Python AST 只解析、不执行</li>
             <li><Check size={14} /> 原始文件始终保留版本哈希</li>
           </ul>
           <div className="source-actions">
-            <button className="source-action" type="button" onClick={startIndex} disabled={Boolean(indexing) || uploading}>
-              {indexing ? <LoaderCircle size={14} className="spin" /> : <Database size={14} />}
-              {job?.status === 'queued' ? '等待 worker' : job?.status === 'running' ? `索引中 ${Math.round(job.progress * 100)}%` : '开始增量索引'}
-            </button>
-            <label className="source-action secondary" aria-label="上传本地文档">
-              {uploading ? <LoaderCircle size={14} className="spin" /> : <Upload size={14} />}
-              {uploading ? '上传中…' : '上传文档'}
-              <input type="file" multiple accept=".pdf,.docx,.txt,.py,.md" onChange={onUpload} disabled={uploading || Boolean(indexing)} />
+            <label className="source-action" aria-label="上传本地文档">
+              {uploading || indexing ? <LoaderCircle size={14} className="spin" /> : <Upload size={14} />}
+              {uploading ? '上传中…' : indexing ? '正在入库…' : '上传文档'}
+              <input type="file" multiple accept=".pdf,.docx,.txt,.text,.py,.md,.markdown" onChange={onUpload} disabled={uploading || Boolean(indexing)} />
             </label>
+            <button className="source-action secondary" type="button" onClick={startIndex} disabled={Boolean(indexing) || uploading}>
+              <Database size={14} />开始增量索引
+            </button>
           </div>
+          {(error || feedback || job?.error) && (
+            <div className="import-result" role="status">
+              {error || feedback}
+              {duplicates > 0 && job && <span> 已跳过 {duplicates} 个重复文件。</span>}
+              {job?.error && <span className="import-failure">{job.error.replace(/[a-f0-9]{64}-/g, '')}</span>}
+              {searchable && <button type="button" onClick={onSearch}>去检索 <ArrowRight size={12} /></button>}
+              {pollError && <button type="button" onClick={() => setPollError(false)}>重新查询进度</button>}
+            </div>
+          )}
           <div className="source-foot"><span>目录</span><code>book/</code></div>
         </article>
 
@@ -1555,9 +1608,6 @@ function SourcesView() {
         </div>
       </section>
 
-      {(error || job?.error || uploadNotice) && (
-        <div className="sources-note"><CircleAlert size={16} /><p>{error || job?.error || uploadNotice}</p></div>
-      )}
       {!error && (
         <div className="sources-note">
           <CircleAlert size={16} />

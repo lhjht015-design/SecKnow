@@ -34,6 +34,7 @@ def settings_for(tmp_path: Path) -> Settings:
 
 def test_health_config_and_safe_index_job(tmp_path: Path) -> None:
     settings = settings_for(tmp_path)
+    settings.embedded_worker = False
     source = settings.corpus_root / "guide.txt"
     source.write_text("ROP 使用已有指令片段构造调用链。", encoding="utf-8")
 

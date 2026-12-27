@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from threading import RLock
+from threading import RLock, Thread
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,19 +12,30 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from secknow.api.graph import router as graph_router
-from secknow.api.notes import mount_notes
 from secknow.api.routes import router as api_router
 from secknow.config import Settings, get_settings
 from secknow.stores.metadata import MetadataStore
+from secknow.worker import Worker
 
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
     settings.ensure_directories()
-    MetadataStore(settings.database_path).initialize()
-    app.state.notebook.initialize()
-    yield
+    if not settings.embedded_worker:
+        MetadataStore(settings.database_path).initialize()
+        yield
+        return
+
+    # A standalone API must also consume the durable queue after a restart.
+    worker = Worker(settings)
+    thread = Thread(target=worker.run_forever, name="document-indexer", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        worker.request_stop()
+        await asyncio.to_thread(thread.join)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -56,7 +68,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.include_router(api_router)
     app.include_router(graph_router)
-    mount_notes(app, local_review=True)
     _mount_frontend(app, configured.frontend_dist)
     return app
 

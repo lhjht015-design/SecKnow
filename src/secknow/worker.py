@@ -6,14 +6,14 @@ import logging
 import os
 import signal
 import socket
+import sqlite3
 import threading
-import time
 from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from secknow.api.security import indexable_files
 from secknow.config import Settings, get_settings
+from secknow.ingestion.discovery import indexable_files
 from secknow.ingestion.pipeline import IngestionPipeline
 from secknow.stores.metadata import JobLeaseLostError, MetadataStore, PreparedDocument
 
@@ -25,14 +25,15 @@ _BATCH_CHUNKS = 2000
 class Worker:
     def __init__(self, settings: Settings, *, owner: str | None = None) -> None:
         self.settings = settings
+        settings.corpus_root.mkdir(parents=True, exist_ok=True)
         self.store = MetadataStore(settings.database_path)
         self.store.initialize()
         self.pipeline = IngestionPipeline(settings, self.store)
         self.owner = owner or f"{socket.gethostname()}:{os.getpid()}"
-        self.stopping = False
+        self._stop = threading.Event()
 
     def request_stop(self) -> None:
-        self.stopping = True
+        self._stop.set()
 
     def run_once(self) -> bool:
         row = self.store.lease_job(self.owner)
@@ -85,9 +86,13 @@ class Worker:
                 return
 
     def run_forever(self, poll_seconds: float = 1.0) -> None:
-        while not self.stopping:
-            if not self.run_once():
-                time.sleep(max(0.05, poll_seconds))
+        while not self._stop.is_set():
+            try:
+                if self.run_once():
+                    continue
+            except sqlite3.OperationalError:
+                LOGGER.exception("Cannot poll the indexing queue, will retry")
+            self._stop.wait(max(0.05, poll_seconds))
 
     def _dispatch(
         self,
@@ -120,7 +125,7 @@ class Worker:
         for index, path in enumerate(files, 1):
             if lease_lost.is_set():
                 raise JobLeaseLostError(f"Job lease lost: {job_id}")
-            if self.stopping:
+            if self._stop.is_set():
                 self.store.update_job(
                     job_id,
                     status="queued",

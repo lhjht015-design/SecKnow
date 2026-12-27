@@ -26,7 +26,7 @@ from secknow.api.schemas import (
 )
 from secknow.api.security import media_type_for, parse_json_fields, resolve_corpus_path
 from secknow.config import RuntimeMode, Settings
-from secknow.ingestion.discovery import SUPPORTED_FORMATS
+from secknow.ingestion.discovery import SUPPORTED_FORMATS, document_version
 from secknow.ingestion.quality import validate_upload
 from secknow.models.bge import model_directory_ready
 from secknow.retrieval.library import search_library, study_notes
@@ -37,9 +37,9 @@ from secknow.sources.manifest import load_manifest
 from secknow.sources.snapshot import SnapshotCatalog
 from secknow.stores.milvus import MilvusStore
 from secknow.stores.neo4j import Neo4jStore
-from secknow.stores.notebook import Notebook
 
 router = APIRouter(prefix="/api")
+_upload_lock = RLock()
 
 
 @router.get("/health", tags=["system"])
@@ -193,7 +193,7 @@ def documents(
 
 
 @router.post("/documents/upload", status_code=201, tags=["documents"])
-async def upload_documents(
+def upload_documents(
     settings: SettingsDependency,
     store: StoreDependency,
     files: Annotated[list[UploadFile], File(description="Documents to add to the corpus")],
@@ -202,10 +202,12 @@ async def upload_documents(
     if not files:
         raise HTTPException(status_code=400, detail="at least one file is required")
     if len(files) > 20:
-        raise HTTPException(status_code=400, detail="at most 20 files can be uploaded at once")
+        raise HTTPException(status_code=400, detail="一次最多上传 20 个文件。")
 
     uploads_root = settings.corpus_root.resolve() / "uploads"
     uploads_root.mkdir(parents=True, exist_ok=True)
+    if uploads_root.resolve() != uploads_root:
+        raise HTTPException(status_code=409, detail="请使用资料库内的普通上传目录。")
     staged: list[tuple[FileSystemPath, str, str, int]] = []
     created_temporary: list[FileSystemPath] = []
     max_bytes = settings.max_upload_mb * 1024 * 1024
@@ -217,24 +219,24 @@ async def upload_documents(
                 supported = ", ".join(sorted(SUPPORTED_FORMATS))
                 raise HTTPException(
                     status_code=415,
-                    detail=f"unsupported document format; allowed: {supported}",
+                    detail=f"{safe_name} 格式不支持，可上传 {supported}",
                 )
             temporary = uploads_root / f".incoming-{uuid.uuid4().hex}.partial"
             created_temporary.append(temporary)
             digest = hashlib.sha256()
             size = 0
             with temporary.open("xb") as stream:
-                while content := await upload.read(1024 * 1024):
+                while content := upload.file.read(1024 * 1024):
                     size += len(content)
                     if size > max_bytes:
                         raise HTTPException(
                             status_code=413,
-                            detail=f"{safe_name} exceeds the {settings.max_upload_mb} MiB limit",
+                            detail=f"{safe_name} 超过 {settings.max_upload_mb} MiB 上限。",
                         )
                     digest.update(content)
                     stream.write(content)
             if size == 0:
-                raise HTTPException(status_code=400, detail=f"{safe_name} is empty")
+                raise HTTPException(status_code=400, detail=f"{safe_name} 是空文件。")
             try:
                 validate_upload(temporary, suffix)
             except ValueError as error:
@@ -242,51 +244,60 @@ async def upload_documents(
             staged.append((temporary, safe_name, digest.hexdigest(), size))
 
         uploaded: list[dict[str, Any]] = []
-        relative_paths: list[str] = []
+        pending: list[str] = []
+        seen: set[str] = set()
         for temporary, safe_name, digest_hex, size in staged:
             suffix = FileSystemPath(safe_name).suffix.casefold()
-            target = next(
-                (
-                    entry for entry in uploads_root.glob(f"{digest_hex}-*{suffix}")
-                    if entry.is_file() and not entry.is_symlink()
-                ),
-                uploads_root / f"{digest_hex}-{safe_name}",
-            )
-            if target.is_symlink():
-                raise HTTPException(status_code=409, detail="上传目标不能是符号链接")
-            if target.exists():
-                if _file_sha256(target) != digest_hex:
-                    raise HTTPException(status_code=409, detail="upload hash collision detected")
-                temporary.unlink(missing_ok=True)
-            else:
-                temporary.replace(target)
+            file_format = SUPPORTED_FORMATS[suffix]
+            with _upload_lock:
+                target = next(
+                    (
+                        entry for entry in uploads_root.glob(f"{digest_hex}-*")
+                        if SUPPORTED_FORMATS.get(entry.suffix.casefold()) == file_format
+                        and entry.is_file() and not entry.is_symlink()
+                    ),
+                    uploads_root / f"{digest_hex}-{safe_name}",
+                )
+                if target.is_symlink():
+                    raise HTTPException(status_code=409, detail="上传目标不能是符号链接")
+                if not target.exists():
+                    temporary.replace(target)
+                elif _file_sha256(target) != digest_hex:
+                    raise HTTPException(status_code=409, detail="已存文件内容变更，请检查原文件。")
             relative = target.relative_to(settings.corpus_root.resolve()).as_posix()
-            if relative in relative_paths:
+            if relative in seen:
                 continue
-            relative_paths.append(relative)
+            seen.add(relative)
+            indexed = store.is_indexed(*document_version(relative, digest_hex))
+            if not indexed:
+                pending.append(relative)
             uploaded.append(
                 {
                     "name": safe_name,
                     "relative_path": relative,
-                    "format": FileSystemPath(safe_name).suffix.casefold().lstrip("."),
+                    "format": file_format.value,
+                    "indexed": indexed,
                     "size_bytes": size,
                     "sha256": digest_hex,
                 }
             )
 
         job_id: str | None = None
-        if auto_index:
+        if auto_index and pending:
             job_id = store.create_job(
                 f"job-{uuid.uuid4()}",
                 "ingest",
-                {"paths": relative_paths, "recursive": False},
+                {"paths": sorted(pending), "recursive": False},
             )
-        return {"files": uploaded, "job_id": job_id, "status": "queued" if job_id else "stored"}
+        return {
+            "files": uploaded,
+            "job_id": job_id,
+            "status": "queued" if job_id else "stored" if pending else "indexed",
+            "duplicates": len(files) - len(pending),
+        }
     finally:
         for upload in files:
-            await upload.close()
-        for temporary, *_ in staged:
-            temporary.unlink(missing_ok=True)
+            upload.file.close()
         for temporary in created_temporary:
             try:
                 temporary.unlink(missing_ok=True)
@@ -338,12 +349,8 @@ def job(job_id: str, store: StoreDependency) -> dict[str, Any]:
 
 
 @router.get("/chunks/{chunk_id}", tags=["search"])
-def get_chunk(
-    chunk_id: str, store: StoreDependency, settings: SettingsDependency
-) -> dict[str, Any]:
+def get_chunk(chunk_id: str, store: StoreDependency) -> dict[str, Any]:
     chunk = store.get_chunks([chunk_id]).get(chunk_id)
-    if chunk is None and chunk_id.startswith("class:"):
-        chunk = Notebook(settings.data_root).published_chunk(chunk_id)
     if chunk is None:
         chunk = next(
             (item for item in (note.to_chunk() for note in study_notes())

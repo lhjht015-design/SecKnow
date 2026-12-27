@@ -281,8 +281,9 @@ export async function fetchRuntimeConfig(signal?: AbortSignal): Promise<RuntimeC
   }
 }
 
-export async function uploadDocuments(files: File[]): Promise<UploadResponse> {
+export async function uploadDocuments(files: File[]): Promise<UploadResponse & { duplicates: number }> {
   if (!files.length) throw new Error('请选择至少一个文件。')
+  if (files.length > 20) throw new Error('一次最多上传 20 个文件。')
   const form = new FormData()
   files.forEach((file) => form.append('files', file, file.name))
   form.append('auto_index', 'true')
@@ -297,6 +298,7 @@ export async function uploadDocuments(files: File[]): Promise<UploadResponse> {
     throw new Error('上传接口返回了无法识别的数据格式。')
   }
   return {
+    duplicates: numberValue(payload.duplicates, files.length - payload.files.length),
     files: payload.files.flatMap((value) => {
       if (!isRecord(value) || typeof value.relative_path !== 'string') return []
       return [{

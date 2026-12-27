@@ -6,7 +6,8 @@ import codecs
 import zipfile
 from pathlib import Path
 
-from secknow.ingestion.discovery import MAGIC
+from secknow.domain.models import DocumentFormat
+from secknow.ingestion.discovery import MAGIC, SUPPORTED_FORMATS
 
 
 def validate_upload(path: Path, suffix: str) -> None:
@@ -53,7 +54,10 @@ def validate_upload(path: Path, suffix: str) -> None:
 
     # Only reject a file that consists entirely of one repeated, non-trivial line.
     # Never reject similar subjects, writing styles, recurring headers or shared quotes.
-    if suffix in {".md", ".txt"} and 1024 <= path.stat().st_size <= 4 * 1024 * 1024:
+    if (
+        SUPPORTED_FORMATS[suffix] in {DocumentFormat.MARKDOWN, DocumentFormat.TEXT}
+        and 1024 <= path.stat().st_size <= 4 * 1024 * 1024
+    ):
         lines = path.read_text(encoding=encoding, errors="surrogateescape").splitlines()
         first = ""
         count = 0

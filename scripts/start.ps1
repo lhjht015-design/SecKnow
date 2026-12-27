@@ -32,8 +32,15 @@ if (-not $NoInfrastructure -and $Mode -ne "strict-lexical") {
     }
 }
 $env:SECKNOW_MODE = $Mode
-$api = saps -FilePath $python -ArgumentList "-m", "secknow.main" -WorkingDirectory $projectRoot -WindowStyle Hidden -PassThru
-$worker = saps -FilePath $python -ArgumentList "-m", "secknow.worker" -WorkingDirectory $projectRoot -WindowStyle Hidden -PassThru
+# This launcher runs a dedicated indexing process. The standalone API embeds one.
+$previousWorkerSetting = $env:SECKNOW_EMBEDDED_WORKER
+try {
+    $env:SECKNOW_EMBEDDED_WORKER = "false"
+    $api = Start-Process -FilePath $python -ArgumentList "-m", "secknow.main" -WorkingDirectory $projectRoot -WindowStyle Hidden -PassThru
+} finally {
+    $env:SECKNOW_EMBEDDED_WORKER = $previousWorkerSetting
+}
+$worker = Start-Process -FilePath $python -ArgumentList "-m", "secknow.worker" -WorkingDirectory $projectRoot -WindowStyle Hidden -PassThru
 @{ api = $api.Id; worker = $worker.Id; mode = $Mode } | ConvertTo-Json | Set-Content $processFile -Encoding utf8
 Write-Host "SecKnow is running in $Mode mode at http://127.0.0.1:8765"
 Write-Host "Use scripts\stop.ps1 to stop the API and worker."

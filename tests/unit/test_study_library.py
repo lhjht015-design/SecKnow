@@ -113,6 +113,7 @@ def test_upload_rejects_invalid_batch_before_publish(
 
 
 def test_duplicate_upload_and_modified_file_guard(settings: Settings) -> None:
+    settings.embedded_worker = False
     data = ("个人笔记\n" + "章节小结和复习题目\n" * 100 + "结论各不相同").encode("utf-16")
     doc = Document()
     doc.add_paragraph("Example")

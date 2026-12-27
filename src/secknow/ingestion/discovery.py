@@ -13,21 +13,41 @@ SUPPORTED_FORMATS = {
     ".pdf": DocumentFormat.PDF,
     ".docx": DocumentFormat.DOCX,
     ".txt": DocumentFormat.TEXT,
+    ".text": DocumentFormat.TEXT,
     ".py": DocumentFormat.PYTHON,
     ".md": DocumentFormat.MARKDOWN,
+    ".markdown": DocumentFormat.MARKDOWN,
 }
 MEDIA_TYPES = {
     ".pdf": "application/pdf",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".txt": "text/plain",
+    ".text": "text/plain",
     ".py": "text/x-python",
     ".md": "text/markdown",
+    ".markdown": "text/markdown",
 }
 MAGIC = {
     ".pdf": b"%PDF-",
     ".docx": b"PK\x03\x04",
 }
 PIPELINE_VERSION = "pipeline-v2"
+
+
+def indexable_files(path: Path, recursive: bool) -> list[Path]:
+    if path.is_file():
+        return [path] if path.suffix.casefold() in SUPPORTED_FORMATS else []
+    iterator = path.rglob("*") if recursive else path.glob("*")
+    return sorted(
+        item
+        for item in iterator
+        if item.is_file() and item.suffix.casefold() in SUPPORTED_FORMATS
+    )
+
+
+def document_version(relative: str, digest: str) -> tuple[str, str]:
+    source_id = stable_id("document", relative.casefold())
+    return source_id, stable_id("version", source_id, digest, PIPELINE_VERSION)
 
 
 class UnsafeCorpusPath(ValueError):
@@ -87,13 +107,15 @@ class DocumentDiscovery:
         ):
             raise UnsafeCorpusPath(f"上传后文件内容发生变化，请重新上传：{resolved.name}")
         stat = resolved.stat()
-        source_id = stable_id("document", relative.casefold())
-        version_id = stable_id("version", source_id, digest, PIPELINE_VERSION)
+        source_id, version_id = document_version(relative, digest)
+        title = resolved.stem
+        if relative.startswith("uploads/"):
+            title = title.removeprefix(digest + "-")
         media_type = MEDIA_TYPES.get(suffix) or mimetypes.guess_type(resolved.name)[0]
         return SourceDocument(
             source_id=source_id,
             version_id=version_id,
-            title=resolved.stem,
+            title=title,
             relative_path=relative,
             absolute_path=str(resolved),
             format=SUPPORTED_FORMATS[suffix],

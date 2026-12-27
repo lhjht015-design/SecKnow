@@ -29,6 +29,12 @@
 .source-action:disabled { cursor: wait; opacity: .72; }
 .source-actions { display: grid; gap: 7px; margin-top: 14px; }
 .source-actions .source-action { margin: 0; }
+label.source-action { cursor: pointer; }
+label.source-action:focus-within { outline: 2px solid var(--cyan); outline-offset: 2px; }
+label.source-action:has(input:disabled) { opacity: .75; cursor: wait; }
+.import-result { margin: 9px 0; color: #45616c; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.import-result button { display: inline-flex; align-items: center; gap: 3px; padding: 2px 5px; font-size: inherit; font-weight: 650; color: #196f75; background: transparent; border: 0; }
+.import-failure { display: block; white-space: pre-wrap; color: #9f422a; }
 .source-action.secondary { border-color: #ddd8ec; color: #6a5eb2; background: #f7f5fd; cursor: pointer; }
 .source-action.secondary:hover { border-color: #bcb2df; background: #f1effb; }
 .source-action input { position: absolute; width: 1px; height: 1px; overflow: hidden; opacity: 0; pointer-events: none; }

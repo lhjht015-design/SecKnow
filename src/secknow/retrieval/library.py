@@ -16,7 +16,6 @@ from secknow.retrieval.regroup import deduplicate
 from secknow.retrieval.reranker import RankedChunk
 from secknow.retrieval.service import RetrievalService
 from secknow.stores.metadata import MetadataStore, segment_for_fts
-from secknow.stores.notebook import Notebook
 
 _BOOK = re.compile(r"《([^《》\n]{1,160})》")
 _PREFIX = re.compile(r"^(?:请问|请解释|请介绍|什么是|如何理解|解释一下|介绍一下|帮我查一下)\s*")
@@ -209,8 +208,6 @@ def search_library(
         if not core:
             raise ValueError("请输入关键词")
         hits = _notes(core.casefold(), browse=browse) if include_notes else []
-        if include_notes and (not browse or not hits):
-            hits += Notebook(service.settings.data_root).search(core)
         if not browse:
             response = service.search(core, min(50, pool))
             warnings = response.warnings

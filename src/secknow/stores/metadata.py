@@ -658,6 +658,14 @@ class MetadataStore:
             total += len(batch)
         return total
 
+    def is_indexed(self, source_id: str, version_id: str) -> bool:
+        with closing(self.connect()) as db:
+            return db.execute(
+                """SELECT 1 FROM chunks WHERE source_id=? AND source_version=?
+                   AND active=1 LIMIT 1""",
+                (source_id, version_id),
+            ).fetchone() is not None
+
     def list_documents(self, active_only: bool = True) -> list[dict[str, Any]]:
         where = "WHERE active=1" if active_only else ""
         with closing(self.connect()) as db:

@@ -8,8 +8,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from secknow.config import Settings
-
-SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".py", ".md"}
+from secknow.ingestion.discovery import MEDIA_TYPES
 
 
 def resolve_corpus_path(
@@ -36,17 +35,6 @@ def resolve_corpus_path(
     return candidate
 
 
-def indexable_files(path: Path, recursive: bool) -> list[Path]:
-    if path.is_file():
-        return [path] if path.suffix.casefold() in SUPPORTED_EXTENSIONS else []
-    iterator = path.rglob("*") if recursive else path.glob("*")
-    return sorted(
-        item
-        for item in iterator
-        if item.is_file() and item.suffix.casefold() in SUPPORTED_EXTENSIONS
-    )
-
-
 def parse_json_fields(row: dict[str, Any]) -> dict[str, Any]:
     output = dict(row)
     for key in ("payload_json", "metadata_json", "manifest_json"):
@@ -60,4 +48,6 @@ def parse_json_fields(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def media_type_for(path: Path) -> str:
-    return mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    return MEDIA_TYPES.get(path.suffix.casefold()) or (
+        mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    )
