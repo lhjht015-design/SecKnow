@@ -16,6 +16,7 @@ def run() -> None:
         port=settings.port,
         workers=settings.workers,
         reload=False,
+        proxy_headers=False,
         access_log=True,
     )
 

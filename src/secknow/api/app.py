@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from secknow.api.graph import router as graph_router
+from secknow.api.notes import mount_notes
 from secknow.api.routes import router as api_router
 from secknow.config import Settings, get_settings
 from secknow.stores.metadata import MetadataStore
@@ -21,6 +22,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
     settings.ensure_directories()
     MetadataStore(settings.database_path).initialize()
+    app.state.notebook.initialize()
     yield
 
 
@@ -54,6 +56,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.include_router(api_router)
     app.include_router(graph_router)
+    mount_notes(app, local_review=True)
     _mount_frontend(app, configured.frontend_dist)
     return app
 

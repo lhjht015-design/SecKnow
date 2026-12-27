@@ -252,6 +252,9 @@ function App() {
               </button>
             )
           })}
+          <a href="/notes" className="nav-item notes-entry" aria-label="班级笔记">
+            <BookOpen size={18} /><span>班级笔记</span>
+          </a>
         </nav>
 
         <div className="sidebar-spacer" />
@@ -1049,7 +1052,8 @@ function EvidenceCard({
   const [continuationLoading, setContinuationLoading] = useState(false)
   const citation = hit.chunk.citation
   const location = formatLocation(citation)
-  const note = hit.channels.study !== undefined
+  const shared = hit.channels.class_notes !== undefined
+  const note = hit.channels.study !== undefined || shared
   const channels = Object.entries(hit.channels).sort((left, right) => right[1] - left[1])
   const previewUrl = pagePreviewUrl(citation)
   const terms = useMemo(() => queryTerms(query), [query])
@@ -1095,7 +1099,7 @@ function EvidenceCard({
           <span className="citation-meta">
             <BookOpen size={13} />
             <span className="citation-path" title={citation.relative_path ?? undefined}>
-              {citation.relative_path ?? (note ? 'SecKnow' : '文档位置未标注')}
+              {citation.relative_path ?? (shared ? '班级笔记' : note ? 'SecKnow' : '文档位置未标注')}
             </span>
             {location && location !== citation.relative_path && (
               <>
@@ -1110,7 +1114,13 @@ function EvidenceCard({
           <strong>{formatScore(hit.score)}</strong>
         </div>
       </header>
-      <EvidenceText text={displayText} expanded={expanded} terms={terms} citation={citation} />
+      {shared ? (
+        <div className={expanded || hit.chunk.text.length <= 320 ? 'evidence-body class-quote' : 'evidence-body class-quote collapsed'}>
+          {hit.chunk.text}
+        </div>
+      ) : (
+        <EvidenceText text={displayText} expanded={expanded} terms={terms} citation={citation} />
+      )}
       {mayContinue && (
         <div className="evidence-continuation">
           {continuation ? (
@@ -1145,7 +1155,7 @@ function EvidenceCard({
         <div className="channel-list" aria-label="召回通道">
           {channels.length ? (
             channels.slice(0, 4).map(([name, score]) => (
-              <span key={name}>{name === 'study' ? '学习笔记' : name}<b>{formatScore(score)}</b></span>
+              <span key={name}>{name === 'study' ? '学习笔记' : name === 'class_notes' ? '同学投稿' : name}<b>{formatScore(score)}</b></span>
             ))
           ) : (
             <span>evidence</span>

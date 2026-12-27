@@ -37,6 +37,7 @@ from secknow.sources.manifest import load_manifest
 from secknow.sources.snapshot import SnapshotCatalog
 from secknow.stores.milvus import MilvusStore
 from secknow.stores.neo4j import Neo4jStore
+from secknow.stores.notebook import Notebook
 
 router = APIRouter(prefix="/api")
 
@@ -337,8 +338,12 @@ def job(job_id: str, store: StoreDependency) -> dict[str, Any]:
 
 
 @router.get("/chunks/{chunk_id}", tags=["search"])
-def get_chunk(chunk_id: str, store: StoreDependency) -> dict[str, Any]:
+def get_chunk(
+    chunk_id: str, store: StoreDependency, settings: SettingsDependency
+) -> dict[str, Any]:
     chunk = store.get_chunks([chunk_id]).get(chunk_id)
+    if chunk is None and chunk_id.startswith("class:"):
+        chunk = Notebook(settings.data_root).published_chunk(chunk_id)
     if chunk is None:
         chunk = next(
             (item for item in (note.to_chunk() for note in study_notes())
