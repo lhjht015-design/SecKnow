@@ -563,7 +563,27 @@ class MetadataStore:
             ).fetchall()
         return {row["chunk_id"]: Chunk.model_validate_json(row["chunk_json"]) for row in rows}
 
-    def search_fts(self, query: str, top_k: int = 40) -> list[tuple[str, float]]:
+    def book_passages(self, title: str, phrase: str, limit: int) -> tuple[Chunk, ...]:
+        """Search active editions only. Ignore spaces inserted by PDF extraction."""
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                """
+                SELECT c.chunk_json
+                -- Keep the small title filter outside the full-text scan.
+                FROM documents AS d CROSS JOIN chunks AS c
+                    ON c.source_id=d.source_id AND c.source_version=d.version_id
+                WHERE d.active=1 AND c.active=1
+                    AND instr(lower(replace(d.title,' ','')), ?) > 0
+                    AND instr(lower(replace(replace(c.text,' ',''),char(10),'')), ?) > 0
+                ORDER BY c.position, c.chunk_id LIMIT ?
+                """,
+                ("".join(title.lower().split()), "".join(phrase.lower().split()), limit),
+            )
+            return tuple(Chunk.model_validate_json(row[0]) for row in rows)
+
+    def search_fts(
+        self, query: str, top_k: int = 40, *, title: str | None = None
+    ) -> list[tuple[str, float]]:
         raw_terms = [term for term in query.replace('"', " ").split() if term]
         if not raw_terms:
             return []
@@ -575,17 +595,26 @@ class MetadataStore:
         if not tokens:
             return []
         expression = " OR ".join(f'"{token}"' for token in tokens)
+        scope = ""
+        parameters: list[Any] = [expression]
+        if title:
+            scope = (
+                "AND c.source_id IN (SELECT source_id FROM documents WHERE active=1 "
+                "AND instr(lower(replace(title,' ','')), ?) > 0)"
+            )
+            parameters.append("".join(title.lower().split()))
+        parameters.append(top_k)
         with closing(self.connect()) as db:
             rows = db.execute(
-                """
+                f"""
                 SELECT f.chunk_id, bm25(chunks_fts, 0.0, 2.0, 1.0) AS score
                 FROM chunks_fts AS f
                 JOIN chunks AS c ON c.chunk_id=f.chunk_id
-                WHERE chunks_fts MATCH ? AND c.active=1
-                ORDER BY score
+                WHERE chunks_fts MATCH ? AND c.active=1 {scope}
+                ORDER BY score, f.chunk_id
                 LIMIT ?
                 """,
-                (expression, top_k),
+                parameters,
             ).fetchall()
         return [(row["chunk_id"], float(-row["score"])) for row in rows]
 

@@ -36,9 +36,34 @@
 .suggestions button { display: flex; align-items: center; gap: 8px; padding: 8px 11px; border: 1px solid #e0e7e9; border-radius: 8px; color: #657680; background: rgba(255,255,255,.7); font-size: 10px; }
 .suggestions button:hover { color: #0c858f; border-color: #bcd8dc; background: #fff; }
 
-.capabilities { max-width: 1000px; display: grid; grid-template-columns: repeat(4, 1fr); margin: 0 auto; border: 1px solid #e0e7ea; border-radius: 12px; background: rgba(255,255,255,.65); box-shadow: var(--shadow-sm); overflow: hidden; }
-.capabilities article { display: flex; align-items: center; gap: 11px; min-height: 76px; padding: 15px 18px; border-right: 1px solid #e7edef; text-align: left; }
-.capabilities article:last-child { border-right: 0; }
+.study-shelf { max-width: 920px; margin: 0 auto; text-align: left; }
+.study-shelf header, .study-shelf h2 { display: flex; align-items: center; gap: 9px; }
+.study-shelf header { justify-content: space-between; }
+.study-shelf h2 { margin: 0; color: #203540; font-size: 17px; font-weight: 650; }
+.study-shelf h2 svg, .study-list button:hover svg { color: #128994; }
+.study-shelf header > span { color: #607783; font-size: 12px; }
+.study-nav { display: flex; flex-wrap: wrap; gap: 3px 20px; margin: 10px 0 6px; border-bottom: 1px solid #d9e3e6; }
+.study-nav button { padding: 10px 0; background: none; border: 0; border-bottom: 2px solid transparent; color: #5c707b; font-size: 13px; }
+.study-nav button[aria-pressed=true], .study-nav button:hover { color: #067982; border-color: #108f99; }
+.study-nav button[aria-pressed=true] { font-weight: 650; }
+.study-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 30px; }
+.study-list button { display: flex; align-items: center; gap: 13px; padding: 15px 6px; color: #283e4c; font-size: 14px; text-align: left; background: none; border: 0; border-bottom: 1px solid #e1e9eb; }
+.study-list button:hover { color: #077983; background: #eaf6f6; }
+.study-list button span { font: 12px Consolas, monospace; color: #16828c; }
+.study-list button svg { color: #859aa2; margin-left: auto; flex-shrink: 0; }
+.study-return, .study-link { color: #077982; font-size: 12px; text-decoration: none; display: inline-flex; gap: 6px; align-items: center; background: none; padding: 5px; border: none; }
+.study-return { display: flex; margin: 0 auto 14px; }
+.study-return:hover, .study-link:hover { text-decoration: underline; }
+.search-hero .suggestions button { font-size: 12px; color: #45626f; }
+.search-hero .suggestions > span { color: #657c85; font-size: 12px; }
+.evidence-card .copy-button { color: #607680; font-size: 11px; }
+@media (max-width: 680px) {
+  .study-list { grid-template-columns: 1fr; }
+  .study-nav { column-gap: 15px; }
+  .study-nav button { font-size: 12px; }
+  .evidence-card > footer, .evidence-actions { flex-wrap: wrap; }
+}
+
 .capability-icon { width: 36px; height: 36px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 9px; }
 .capability-icon.cyan { color: var(--cyan); background: var(--cyan-soft); }
 .capability-icon.violet, .capability-icon.purple { color: var(--violet); background: var(--violet-soft); }

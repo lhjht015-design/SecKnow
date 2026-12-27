@@ -20,3 +20,10 @@ def test_mean_metrics_and_invalid_gold() -> None:
     assert aggregate.recall_at_k == 0.5
     with pytest.raises(ValueError, match="cannot be empty"):
         retrieval_metrics(set(), [], 1)
+
+
+def test_duplicate_results_do_not_inflate_scores_or_shift_ranks() -> None:
+    metrics = retrieval_metrics({"a"}, ["a", "a"], 2)
+    assert metrics.precision_at_k == 0.5
+    assert metrics.recall_at_k == metrics.ndcg_at_k == 1.0
+    assert retrieval_metrics({"b"}, ["a", "a", "b"], 3).mrr == 1 / 3

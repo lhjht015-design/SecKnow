@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import mimetypes
+import re
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -79,6 +80,12 @@ class DocumentDiscovery:
         self._verify_magic(resolved, suffix)
         relative = resolved.relative_to(self.root).as_posix()
         digest = sha256_file(resolved)
+        if (
+            relative.startswith("uploads/")
+            and re.match(r"^[a-f0-9]{64}-", resolved.name)
+            and not resolved.name.startswith(digest + "-")
+        ):
+            raise UnsafeCorpusPath(f"上传后文件内容发生变化，请重新上传：{resolved.name}")
         stat = resolved.stat()
         source_id = stable_id("document", relative.casefold())
         version_id = stable_id("version", source_id, digest, PIPELINE_VERSION)

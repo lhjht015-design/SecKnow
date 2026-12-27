@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import zipfile
+from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -63,19 +65,27 @@ class LocalDenseStore:
             return False
         try:
             with np.load(path, allow_pickle=False) as payload:
-                chunk_ids = [str(item) for item in payload["chunk_ids"]]
+                raw_ids = payload["chunk_ids"]
+                if raw_ids.ndim != 1:
+                    raise ValueError("Invalid chunk IDs")
+                chunk_ids = [str(item) for item in raw_ids]
                 matrix = np.asarray(payload["matrix"], dtype=np.float32)
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError, EOFError, zipfile.BadZipFile):
             self._failed_version = version
             return False
         if matrix.ndim != 2 or matrix.shape[0] != len(chunk_ids):
             self._failed_version = version
             return False
-        # 预先做 L2 归一化，之后点积即余弦相似度
-        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-        norms[norms == 0] = 1.0
-        self._matrix = matrix / norms
-        self._chunk_ids = chunk_ids
+        # Discard ambiguous IDs and invalid rows without modifying the original snapshot.
+        counts = Counter(chunk_ids)
+        unique = np.array([bool(key.strip()) and counts[key] == 1 for key in chunk_ids], bool)
+        norms = np.linalg.norm(matrix.astype(np.float64), axis=1)
+        valid = unique & np.isfinite(norms) & (norms > 0)
+        if not valid.any():
+            self._failed_version = version
+            return False
+        self._matrix = (matrix[valid] / norms[valid, None]).astype(np.float32)
+        self._chunk_ids = [key for key, ok in zip(chunk_ids, valid, strict=True) if ok]
         self._loaded_version = version
         self._failed_version = None
         return True
@@ -87,6 +97,7 @@ class LocalDenseStore:
         self._matrix = None
         self._chunk_ids = []
         self._loaded_version = None
+        self._failed_version = None
 
     # -- 检索 ----------------------------------------------------------------------
 
@@ -97,7 +108,7 @@ class LocalDenseStore:
         if query.shape[0] != self._matrix.shape[1]:
             return []
         norm = float(np.linalg.norm(query))
-        if norm == 0.0:
+        if not np.isfinite(norm) or norm == 0.0:
             return []
         scores = self._matrix @ (query / norm)
         limit = min(top_k, scores.shape[0])

@@ -26,8 +26,10 @@ from secknow.api.schemas import (
 )
 from secknow.api.security import media_type_for, parse_json_fields, resolve_corpus_path
 from secknow.config import RuntimeMode, Settings
-from secknow.ingestion.discovery import MAGIC, SUPPORTED_FORMATS
+from secknow.ingestion.discovery import SUPPORTED_FORMATS
+from secknow.ingestion.quality import validate_upload
 from secknow.models.bge import model_directory_ready
+from secknow.retrieval.library import search_library, study_notes
 from secknow.retrieval.service import RetrievalService
 from secknow.runtime import capability_report
 from secknow.solving.service import recommend as recommend_chains
@@ -173,6 +175,14 @@ def rollback_snapshot(
     return metadata.model_dump(mode="json")
 
 
+@router.get("/study", tags=["documents"])
+def study_catalog() -> dict[str, list[str]]:
+    groups: dict[str, list[str]] = {}
+    for note in study_notes():
+        groups.setdefault(note.group, []).append(note.title)
+    return groups
+
+
 @router.get("/documents", tags=["documents"])
 def documents(
     store: StoreDependency,
@@ -224,13 +234,25 @@ async def upload_documents(
                     stream.write(content)
             if size == 0:
                 raise HTTPException(status_code=400, detail=f"{safe_name} is empty")
-            _verify_upload_signature(temporary, suffix)
+            try:
+                validate_upload(temporary, suffix)
+            except ValueError as error:
+                raise HTTPException(status_code=415, detail=f"{safe_name} · {error}") from error
             staged.append((temporary, safe_name, digest.hexdigest(), size))
 
         uploaded: list[dict[str, Any]] = []
         relative_paths: list[str] = []
         for temporary, safe_name, digest_hex, size in staged:
-            target = uploads_root / f"{digest_hex}-{safe_name}"
+            suffix = FileSystemPath(safe_name).suffix.casefold()
+            target = next(
+                (
+                    entry for entry in uploads_root.glob(f"{digest_hex}-*{suffix}")
+                    if entry.is_file() and not entry.is_symlink()
+                ),
+                uploads_root / f"{digest_hex}-{safe_name}",
+            )
+            if target.is_symlink():
+                raise HTTPException(status_code=409, detail="上传目标不能是符号链接")
             if target.exists():
                 if _file_sha256(target) != digest_hex:
                     raise HTTPException(status_code=409, detail="upload hash collision detected")
@@ -238,6 +260,8 @@ async def upload_documents(
             else:
                 temporary.replace(target)
             relative = target.relative_to(settings.corpus_root.resolve()).as_posix()
+            if relative in relative_paths:
+                continue
             relative_paths.append(relative)
             uploaded.append(
                 {
@@ -316,6 +340,12 @@ def job(job_id: str, store: StoreDependency) -> dict[str, Any]:
 def get_chunk(chunk_id: str, store: StoreDependency) -> dict[str, Any]:
     chunk = store.get_chunks([chunk_id]).get(chunk_id)
     if chunk is None:
+        chunk = next(
+            (item for item in (note.to_chunk() for note in study_notes())
+             if item.chunk_id == chunk_id),
+            None,
+        )
+    if chunk is None:
         raise HTTPException(status_code=404, detail="chunk not found")
     return chunk.model_dump(mode="json")
 
@@ -376,7 +406,7 @@ def search(
     service, service_lock = _retrieval_runtime(request, request_settings)
     try:
         with service_lock:
-            response = service.search(search_request.query, search_request.top_k)
+            response = search_library(service, search_request.query, search_request.top_k)
     except (ValueError, sqlite3.OperationalError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     evidence = EvidenceBuilder().build(response)
@@ -442,7 +472,9 @@ def source_file(relative_path: str, settings: SettingsDependency) -> FileRespons
     path = resolve_corpus_path(settings, relative_path, require_file=True)
     allowed = {".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
     if path.suffix.casefold() not in allowed:
-        raise HTTPException(status_code=415, detail="only PDF and raster image preview is supported")
+        raise HTTPException(
+            status_code=415, detail="only PDF and raster image preview is supported"
+        )
     return FileResponse(path, media_type=media_type_for(path), filename=path.name)
 
 
@@ -546,19 +578,6 @@ def _safe_upload_name(filename: str) -> str:
     }:
         stem = f"document-{stem}"
     return f"{stem}{suffix}"
-
-
-def _verify_upload_signature(path: FileSystemPath, suffix: str) -> None:
-    expected = MAGIC.get(suffix)
-    if expected is None:
-        return
-    with path.open("rb") as stream:
-        header = stream.read(len(expected))
-    if header != expected:
-        raise HTTPException(
-            status_code=415,
-            detail=f"file content does not match the {suffix} extension",
-        )
 
 
 def _file_sha256(path: FileSystemPath) -> str:

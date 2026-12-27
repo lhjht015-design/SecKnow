@@ -5,7 +5,9 @@ import hashlib
 import json
 import re
 import tempfile
+import zipfile
 from collections.abc import Sequence
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -120,6 +122,18 @@ class BgeM3Encoder:
             {int(token): float(weight) for token, weight in weights.items()}
             for weights in output["lexical_weights"]
         ]
+        if (
+            dense.ndim != 2
+            or len(dense) != len(texts)
+            or len(sparse) != len(texts)
+            or not np.isfinite(dense).all()
+            or not np.all(np.any(dense != 0, axis=1))
+            or any(
+                token < 0 or not np.isfinite(weight) or weight < 0
+                for row in sparse for token, weight in row.items()
+            )
+        ):
+            raise RuntimeError("Invalid BGE embedding output")
         return dense, sparse
 
     def _cache_path(self, text: str) -> Path:
@@ -154,6 +168,15 @@ class BgeM3Encoder:
         self._model_fingerprint = fingerprint
         return fingerprint
 
+    @cached_property
+    def _dimension(self) -> int | None:
+        try:
+            config = json.loads((self.model_path / "config.json").read_text(encoding="utf-8"))
+            size = config.get("hidden_size") if isinstance(config, dict) else None
+            return size if isinstance(size, int) and size > 0 else None
+        except (OSError, ValueError):
+            return None
+
     def _load_cached(self, text: str) -> tuple[np.ndarray, dict[int, float]] | None:
         path = self._cache_path(text)
         if not path.is_file():
@@ -161,17 +184,27 @@ class BgeM3Encoder:
         try:
             with np.load(path, allow_pickle=False) as payload:
                 dense = np.asarray(payload["dense"], dtype=np.float32)
-                token_ids = np.asarray(payload["token_ids"], dtype=np.int64)
+                token_ids = np.asarray(payload["token_ids"])
                 weights = np.asarray(payload["weights"], dtype=np.float32)
             if dense.ndim != 1 or token_ids.ndim != 1 or weights.ndim != 1:
                 return None
-            if len(token_ids) != len(weights):
+            if (
+                not np.isfinite(dense).all()
+                or not dense.any()
+                or (self._dimension is not None and dense.size != self._dimension)
+                or len(token_ids) != len(weights)
+                or not np.issubdtype(token_ids.dtype, np.integer)
+                or (token_ids < 0).any()
+                or len(np.unique(token_ids)) != len(token_ids)
+                or not np.isfinite(weights).all()
+                or (weights < 0).any()
+            ):
                 return None
             return dense, {
                 int(token): float(weight)
                 for token, weight in zip(token_ids, weights, strict=True)
             }
-        except (KeyError, OSError, ValueError):
+        except (KeyError, OSError, ValueError, TypeError, EOFError, zipfile.BadZipFile):
             return None
 
     def _save_cached(

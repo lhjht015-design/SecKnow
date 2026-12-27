@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 from secknow.config import RuntimeMode, get_settings
@@ -10,6 +11,7 @@ from secknow.evaluation import mean_metrics, retrieval_metrics
 from secknow.ingestion.discovery import DocumentDiscovery
 from secknow.ingestion.pipeline import IngestionPipeline, IngestionResult
 from secknow.main import run as run_api
+from secknow.retrieval.library import search_library
 from secknow.retrieval.service import RetrievalService
 from secknow.runtime import capability_report
 from secknow.stores.metadata import MetadataStore
@@ -19,10 +21,8 @@ from secknow.worker import run as run_worker
 # 直接 print 会抛 UnicodeEncodeError 把整条命令打断。统一改成 UTF-8 + 可替换。
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
-        try:
+        with suppress(ValueError, OSError):
             _stream.reconfigure(encoding="utf-8", errors="replace")
-        except (ValueError, OSError):
-            pass
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> None:
         selected = settings
         if args.mode:
             selected = settings.model_copy(update={"mode": RuntimeMode(args.mode)})
-        response = RetrievalService(selected).search(args.query, args.top_k)
+        response = search_library(RetrievalService(selected), args.query, args.top_k)
         print(response.model_dump_json(indent=2))
         return
     if args.command == "evaluate":
@@ -100,7 +100,7 @@ def main(argv: list[str] | None = None) -> None:
                 relevant = {str(item) for item in row.get("relevant_chunk_ids", []) if item}
                 if not query or not relevant:
                     raise SystemExit(f"invalid judgement at line {line_number}")
-                response = service.search(query, args.top_k)
+                response = search_library(service, query, args.top_k)
                 metric_rows.append(
                     retrieval_metrics(
                         relevant,

@@ -21,8 +21,12 @@ def retrieval_metrics(
         raise ValueError("k must be positive")
     if not relevant_ids:
         raise ValueError("relevant_ids cannot be empty")
-    ranked = ranked_ids[:k]
-    relevance = [1 if item_id in relevant_ids else 0 for item_id in ranked]
+    # A duplicate consumes a rank but cannot earn a second relevance credit.
+    seen: set[str] = set()
+    relevance = []
+    for item_id in ranked_ids[:k]:
+        relevance.append(int(item_id in relevant_ids and item_id not in seen))
+        seen.add(item_id)
     hit_count = sum(relevance)
     reciprocal_rank = next(
         (1.0 / rank for rank, relevant in enumerate(relevance, 1) if relevant),

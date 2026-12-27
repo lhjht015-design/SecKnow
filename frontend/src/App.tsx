@@ -23,7 +23,6 @@ import {
   TerminalSquare,
   Upload,
   X,
-  Zap,
 } from 'lucide-react'
 import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -35,6 +34,7 @@ import {
   fetchJob,
   fetchRuntimeConfig,
   fetchSources,
+  fetchStudyCatalog,
   searchKnowledge,
   uploadDocuments,
 } from './api'
@@ -98,9 +98,9 @@ const NAV_ITEMS: { id: ViewId; label: string; icon: typeof Search }[] = [
 ]
 
 const EXAMPLE_QUERIES = [
-  '解释 ROP 链的构造步骤与常见约束',
-  'CVE 与 CWE 在漏洞分类中的关系是什么？',
-  'ELF 重定位表如何辅助逆向分析？',
+  '进程和线程有什么区别？',
+  '为什么浏览器会发送预检请求？',
+  '《程序员的自我修养》动态链接',
 ]
 
 function formatLocation(citation: Citation): string {
@@ -305,6 +305,11 @@ function App() {
             <SearchView
               query={query}
               setQuery={setQuery}
+              onClear={() => {
+                setQuery('')
+                setResponse(null)
+                setError(null)
+              }}
               mode={mode}
               setMode={switchMode}
               serverMode={serverMode}
@@ -342,6 +347,7 @@ function App() {
 interface SearchViewProps {
   query: string
   setQuery: (value: string) => void
+  onClear: () => void
   mode: RuntimeMode
   setMode: (value: RuntimeMode) => void
   serverMode: RuntimeMode
@@ -358,6 +364,7 @@ interface SearchViewProps {
 function SearchView({
   query,
   setQuery,
+  onClear,
   mode,
   setMode,
   serverMode,
@@ -371,6 +378,18 @@ function SearchView({
   onSearch,
 }: SearchViewProps) {
   const hasResults = Boolean(response || error || loading)
+  const [catalog, setCatalog] = useState<Record<string, string[]>>({})
+  const [selected, setSelected] = useState('')
+  useEffect(() => {
+    const controller = new AbortController()
+    void fetchStudyCatalog(controller.signal).then(setCatalog).catch(() => {
+      // Search also works with older local servers that have no notes endpoint.
+    })
+    return () => controller.abort()
+  }, [])
+  const groups = Object.keys(catalog)
+  const current = selected || groups[0] || ''
+  const titles = catalog[current] || []
   return (
     <div className={hasResults ? 'search-page results-state' : 'search-page'}>
       <section className="search-hero" aria-labelledby="search-title">
@@ -378,15 +397,15 @@ function SearchView({
           <span /> OFFLINE SECURITY KNOWLEDGE
         </div>
         <h1 id="search-title">
-          从证据出发，<em>找到可信答案。</em>
+          查概念，<em>读原文。</em>
         </h1>
         <p>
-          面向 CTF 与安全研究的本地知识检索。融合词法、向量与图关系，所有结论可回溯到原始资料。
+          直接提问，或用《书名》加关键词查找指定教材中的段落。
         </p>
 
         <form className="search-form" onSubmit={(event) => void onSearch(event)}>
           <label className="sr-only" htmlFor="knowledge-query">
-            输入安全知识问题
+            搜索知识库
           </label>
           <div className="search-box">
             <Search className="search-leading" size={22} aria-hidden="true" />
@@ -394,7 +413,7 @@ function SearchView({
               id="knowledge-query"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="搜索漏洞、利用技术、代码符号或安全概念…"
+              placeholder="搜索概念、英文缩写或教材原文…"
               autoComplete="off"
               spellCheck={false}
               disabled={loading}
@@ -404,7 +423,7 @@ function SearchView({
                 className="clear-button"
                 type="button"
                 aria-label="清空搜索内容"
-                onClick={() => setQuery('')}
+                onClick={onClear}
               >
                 <X size={17} />
               </button>
@@ -472,34 +491,37 @@ function SearchView({
         )}
       </section>
 
-      {!hasResults && <CapabilityStrip />}
+      {!hasResults && groups.length > 0 && (
+        <section className="study-shelf" aria-labelledby="study-title">
+          <header>
+            <h2 id="study-title"><BookOpen size={18} /> 学习笔记</h2>
+            <span>{groups.length} 个主题 · {Object.values(catalog).flat().length} 篇</span>
+          </header>
+          <div className="study-nav" role="group" aria-label="选择笔记主题">
+            {groups.map((group) => (
+              <button key={group} type="button" aria-pressed={group === current}
+                onClick={() => setSelected(group)}>{group}</button>
+            ))}
+          </div>
+          <div className="study-list" aria-live="polite">
+            {titles.map((title, index) => (
+              <button type="button" key={title} onClick={() => void onSearch(undefined, '笔记：' + title)}>
+                <span>{String(index + 1).padStart(2, '0')}</span>
+                {title}<ChevronRight size={15} aria-hidden="true" />
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+      {hasResults && !loading && (
+        <button className="study-return" type="button" onClick={onClear}>
+          <BookOpen size={14} /> 返回学习目录
+        </button>
+      )}
       {loading && <SearchProgress query={lastQuery} mode={mode} />}
       {error && <ErrorState message={error} onRetry={() => void onSearch()} />}
       {response && !loading && <Results response={response} />}
     </div>
-  )
-}
-
-function CapabilityStrip() {
-  return (
-    <section className="capabilities" aria-label="检索能力">
-      <article>
-        <span className="capability-icon cyan"><FileSearch size={19} /></span>
-        <div><strong>可验证检索</strong><small>BM25 · TF-IDF · 精确标识符</small></div>
-      </article>
-      <article>
-        <span className="capability-icon violet"><Network size={19} /></span>
-        <div><strong>图关系扩展</strong><small>实体 · 路径 · 跨文档关联</small></div>
-      </article>
-      <article>
-        <span className="capability-icon green"><Link2 size={19} /></span>
-        <div><strong>原文级引用</strong><small>页码 · 行号 · 版本 · 可信度</small></div>
-      </article>
-      <article>
-        <span className="capability-icon amber"><Zap size={19} /></span>
-        <div><strong>竞赛友好</strong><small>无生成模型也可完整运行</small></div>
-      </article>
-    </section>
   )
 }
 
@@ -615,7 +637,12 @@ function Results({ response }: { response: SearchResponse }) {
                 key={hit.chunk.chunk_id}
                 hit={hit}
                 copied={copied === hit.chunk.chunk_id}
-                onCopy={() => void copyText(hit.chunk.chunk_id, hit.chunk.text)}
+                onCopy={() => void copyText(hit.chunk.chunk_id, [
+                  hit.chunk.text,
+                  '',
+                  hit.chunk.citation.title + ' · ' + formatLocation(hit.chunk.citation),
+                  hit.chunk.citation.url ?? hit.chunk.citation.relative_path ?? '',
+                ].join('\n').trim())}
                 query={response.query}
                 tableView={tableView}
               />
@@ -644,7 +671,7 @@ function Results({ response }: { response: SearchResponse }) {
         <div className="empty-results">
           <FileSearch size={28} />
           <strong>未找到匹配证据</strong>
-          <p>尝试使用 CVE/CWE 编号、函数名或更具体的安全术语。</p>
+          <p>试试更短的关键词，或去掉书名号查找其他资料。</p>
         </div>
       )}
     </section>
@@ -1022,6 +1049,7 @@ function EvidenceCard({
   const [continuationLoading, setContinuationLoading] = useState(false)
   const citation = hit.chunk.citation
   const location = formatLocation(citation)
+  const note = hit.channels.study !== undefined
   const channels = Object.entries(hit.channels).sort((left, right) => right[1] - left[1])
   const previewUrl = pagePreviewUrl(citation)
   const terms = useMemo(() => queryTerms(query), [query])
@@ -1067,7 +1095,7 @@ function EvidenceCard({
           <span className="citation-meta">
             <BookOpen size={13} />
             <span className="citation-path" title={citation.relative_path ?? undefined}>
-              {citation.relative_path ?? '文档位置未标注'}
+              {citation.relative_path ?? (note ? 'SecKnow' : '文档位置未标注')}
             </span>
             {location && location !== citation.relative_path && (
               <>
@@ -1117,7 +1145,7 @@ function EvidenceCard({
         <div className="channel-list" aria-label="召回通道">
           {channels.length ? (
             channels.slice(0, 4).map(([name, score]) => (
-              <span key={name}>{name}<b>{formatScore(score)}</b></span>
+              <span key={name}>{name === 'study' ? '学习笔记' : name}<b>{formatScore(score)}</b></span>
             ))
           ) : (
             <span>evidence</span>
@@ -1134,13 +1162,18 @@ function EvidenceCard({
               <BookOpen size={14} /> 查看原页
             </a>
           )}
+          {note && citation.url?.startsWith('https://') && (
+            <a className="study-link" href={citation.url} target="_blank" rel="noreferrer">
+              <Link2 size={14} /> 参考原文 ↗
+            </a>
+          )}
           <button className="copy-button" type="button" onClick={onCopy}>
             {copied ? <Check size={14} /> : <Copy size={14} />}
-            {copied ? '已复制' : '复制证据'}
+            {copied ? '已复制' : '复制并附出处'}
           </button>
         </div>
       </footer>
-      <details className="graph-detail" onToggle={(event) => setGraphOpen(event.currentTarget.open)}>
+      {!note && <details className="graph-detail" onToggle={(event) => setGraphOpen(event.currentTarget.open)}>
         <summary><Network size={14} /> 查看查询子图与排名解释</summary>
         {hit.explanation && <p>{hit.explanation}</p>}
         {hit.graph_paths.map((path, pathIndex) => (
@@ -1157,7 +1190,7 @@ function EvidenceCard({
         )}
         {graphError && <div className="graph-error">{graphError}</div>}
         {graph && <MiniGraph graph={graph} seedId={hit.chunk.chunk_id} />}
-      </details>
+      </details>}
     </article>
   )
 }

@@ -179,7 +179,7 @@ function decodeResponse(payload: unknown): SearchResponse {
     hits,
     elapsed_ms: numberValue(nested.elapsed_ms),
     ranking_score_calibrated: nested.ranking_score_calibrated === true,
-    warnings: [...stringArray(nested.warnings), ...(answer?.warnings ?? [])],
+    warnings: [...new Set([...stringArray(nested.warnings), ...(answer?.warnings ?? [])])],
     answer,
     generated_answer:
       typeof nested.generated_answer === 'string' ? nested.generated_answer : null,
@@ -310,6 +310,14 @@ export async function uploadDocuments(files: File[]): Promise<UploadResponse> {
     job_id: typeof payload.job_id === 'string' ? payload.job_id : null,
     status: stringValue(payload.status, 'stored'),
   }
+}
+
+export async function fetchStudyCatalog(signal: AbortSignal): Promise<Record<string, string[]>> {
+  const response = await fetch('/api/study', { signal })
+  if (!response.ok) throw new Error(await errorMessage(response))
+  const data: unknown = await response.json()
+  if (!isRecord(data)) throw new Error('学习目录格式有误')
+  return Object.fromEntries(Object.entries(data).map(([group, titles]) => [group, stringArray(titles)]))
 }
 
 export async function fetchSources(signal?: AbortSignal): Promise<SourcesResponse> {
