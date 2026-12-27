@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
@@ -21,16 +23,19 @@ _FTS_STOPWORDS = frozenset({
     "的", "了", "和", "与", "或", "在", "是", "有", "为", "对", "从", "到", "中", "上", "下",
     "这个", "那个", "可以", "我们", "你们", "他们", "一个", "什么", "怎么", "如何", "以及",
 })
-_segment_cache: dict[str, str] = {}
+_MAX_CACHED_CHARS = 256
 
 
 def segment_for_fts(text: str) -> str:
     """把文本切成空格分隔的 token 序列，供 FTS5 索引与查询共用。"""
     if not text:
         return ""
-    cached = _segment_cache.get(text)
-    if cached is not None:
-        return cached
+    if len(text) > _MAX_CACHED_CHARS:
+        return _segment(text)
+    return _cached_segment(text)
+
+
+def _segment(text: str) -> str:
     import jieba
 
     tokens: list[str] = []
@@ -42,11 +47,31 @@ def segment_for_fts(text: str) -> str:
         if not any(ch.isalnum() for ch in stripped):
             continue
         tokens.append(stripped.casefold())
-    result = " ".join(tokens)
-    # 缓存上限，避免导入几万块时把内存吃满
-    if len(_segment_cache) < 200_000:
-        _segment_cache[text] = result
-    return result
+    return " ".join(tokens)
+
+
+# Reuse short titles, section names and queries without retaining the entire corpus.
+_cached_segment = lru_cache(maxsize=4096)(_segment)
+
+
+@dataclass(frozen=True)
+class PreparedDocument:
+    document: SourceDocument
+    elements: tuple[ParsedElement, ...]
+    symbols: tuple[CodeSymbol, ...]
+    chunks: tuple[Chunk, ...]
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class IndexBase:
+    versions: dict[str, str]
+    chunks: tuple[Chunk, ...]
+    symbols: tuple[CodeSymbol, ...]
+
+
+class IndexChangedError(RuntimeError):
+    """Another writer published a new index while this one was being built."""
 
 
 class JobLeaseLostError(RuntimeError):
@@ -68,16 +93,19 @@ class MetadataStore:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        connection = self.connect()
+        with closing(self.connect()) as db, self._write_transaction(db):
+            yield db
+
+    @staticmethod
+    @contextmanager
+    def _write_transaction(db: sqlite3.Connection) -> Iterator[None]:
+        db.execute("BEGIN IMMEDIATE")
         try:
-            connection.execute("BEGIN IMMEDIATE")
-            yield connection
-            connection.execute("COMMIT")
+            yield
+            db.commit()
         except BaseException:
-            connection.execute("ROLLBACK")
+            db.rollback()
             raise
-        finally:
-            connection.close()
 
     def initialize(self) -> None:
         connection = self.connect()
@@ -200,38 +228,46 @@ class MetadataStore:
             connection.close()
 
     def upsert_document(self, document: SourceDocument, active: bool = False) -> None:
-        values = document.model_dump(mode="json")
         with self.transaction() as db:
-            db.execute(
-                """
-                INSERT INTO documents(
-                    source_id, version_id, title, relative_path, absolute_path,
-                    format, media_type, size_bytes, sha256, language, modified_at,
-                    discovered_at, metadata_json, active
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(source_id, version_id) DO UPDATE SET
-                    title=excluded.title,
-                    relative_path=excluded.relative_path,
-                    absolute_path=excluded.absolute_path,
-                    metadata_json=excluded.metadata_json
-                """,
-                (
-                    document.source_id,
-                    document.version_id,
-                    document.title,
-                    document.relative_path,
-                    document.absolute_path,
-                    document.format.value,
-                    document.media_type,
-                    document.size_bytes,
-                    document.sha256,
-                    document.language,
-                    values["modified_at"],
-                    values["discovered_at"],
-                    json.dumps(document.metadata, ensure_ascii=False),
-                    int(active),
-                ),
-            )
+            self._upsert_document(db, document, active)
+
+    @staticmethod
+    def _upsert_document(
+        db: sqlite3.Connection, document: SourceDocument, active: bool = False
+    ) -> None:
+        values = document.model_dump(mode="json")
+        db.execute(
+            """
+            INSERT INTO documents(
+                source_id, version_id, title, relative_path, absolute_path,
+                format, media_type, size_bytes, sha256, language, modified_at,
+                discovered_at, metadata_json, active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_id, version_id) DO UPDATE SET
+                title=excluded.title,
+                relative_path=excluded.relative_path,
+                absolute_path=excluded.absolute_path,
+                modified_at=excluded.modified_at,
+                discovered_at=excluded.discovered_at,
+                metadata_json=excluded.metadata_json
+            """,
+            (
+                document.source_id,
+                document.version_id,
+                document.title,
+                document.relative_path,
+                document.absolute_path,
+                document.format.value,
+                document.media_type,
+                document.size_bytes,
+                document.sha256,
+                document.language,
+                values["modified_at"],
+                values["discovered_at"],
+                json.dumps(document.metadata, ensure_ascii=False),
+                int(active),
+            ),
+        )
 
     def replace_elements(
         self,
@@ -240,27 +276,36 @@ class MetadataStore:
         elements: Sequence[ParsedElement],
     ) -> None:
         with self.transaction() as db:
-            db.execute(
-                "DELETE FROM elements WHERE source_id=? AND source_version=?",
-                (source_id, version_id),
-            )
-            db.executemany(
-                """
-                INSERT INTO elements(
-                    element_id, source_id, source_version, position, element_json, active
-                ) VALUES (?, ?, ?, ?, ?, 0)
-                """,
-                [
-                    (
-                        element.element_id,
-                        element.source_id,
-                        element.source_version,
-                        element.order,
-                        element.model_dump_json(),
-                    )
-                    for element in elements
-                ],
-            )
+            self._replace_elements(db, source_id, version_id, elements)
+
+    @staticmethod
+    def _replace_elements(
+        db: sqlite3.Connection,
+        source_id: str,
+        version_id: str,
+        elements: Sequence[ParsedElement],
+    ) -> None:
+        db.execute(
+            "DELETE FROM elements WHERE source_id=? AND source_version=?",
+            (source_id, version_id),
+        )
+        db.executemany(
+            """
+            INSERT INTO elements(
+                element_id, source_id, source_version, position, element_json, active
+            ) VALUES (?, ?, ?, ?, ?, 0)
+            """,
+            (
+                (
+                    element.element_id,
+                    element.source_id,
+                    element.source_version,
+                    element.order,
+                    element.model_dump_json(),
+                )
+                for element in elements
+            ),
+        )
 
     def replace_code_symbols(
         self,
@@ -269,68 +314,171 @@ class MetadataStore:
         symbols: Sequence[CodeSymbol],
     ) -> None:
         with self.transaction() as db:
-            db.execute(
-                "DELETE FROM code_symbols WHERE source_id=? AND source_version=?",
-                (source_id, version_id),
-            )
-            db.executemany(
-                """
-                INSERT INTO code_symbols(
-                    symbol_id, element_id, source_id, source_version, symbol_json, active
-                ) VALUES (?, ?, ?, ?, ?, 0)
-                """,
-                [
-                    (
-                        symbol.symbol_id,
-                        symbol.element_id,
-                        source_id,
-                        version_id,
-                        symbol.model_dump_json(),
-                    )
-                    for symbol in symbols
-                ],
-            )
+            self._replace_code_symbols(db, source_id, version_id, symbols)
+
+    @staticmethod
+    def _replace_code_symbols(
+        db: sqlite3.Connection,
+        source_id: str,
+        version_id: str,
+        symbols: Sequence[CodeSymbol],
+    ) -> None:
+        db.execute(
+            "DELETE FROM code_symbols WHERE source_id=? AND source_version=?",
+            (source_id, version_id),
+        )
+        db.executemany(
+            """
+            INSERT INTO code_symbols(
+                symbol_id, element_id, source_id, source_version, symbol_json, active
+            ) VALUES (?, ?, ?, ?, ?, 0)
+            """,
+            (
+                (
+                    symbol.symbol_id,
+                    symbol.element_id,
+                    source_id,
+                    version_id,
+                    symbol.model_dump_json(),
+                )
+                for symbol in symbols
+            ),
+        )
 
     def replace_chunks(self, source_id: str, version_id: str, chunks: Sequence[Chunk]) -> None:
         with self.transaction() as db:
-            db.execute(
-                "DELETE FROM chunks_fts WHERE chunk_id IN "
-                "(SELECT chunk_id FROM chunks WHERE source_id=? AND source_version=?)",
-                (source_id, version_id),
+            self._delete_chunks(db, [(source_id, version_id)])
+            self._insert_chunks(db, chunks)
+            db.executemany(
+                "INSERT INTO chunks_fts(chunk_id, title, section, text) VALUES (?, ?, ?, ?)",
+                (self._fts_row(chunk) for chunk in chunks),
             )
-            db.execute(
-                "DELETE FROM chunks WHERE source_id=? AND source_version=?",
-                (source_id, version_id),
+
+    @staticmethod
+    def _delete_chunks(db: sqlite3.Connection, versions: Sequence[tuple[str, str]]) -> None:
+        # FTS5 has no index on chunk_id. Scan it at most once for the entire batch,
+        # and skip that scan when all versions are new.
+        db.execute(
+            "CREATE TEMP TABLE incoming(source_id, version_id, PRIMARY KEY(source_id, version_id))"
+        )
+        db.executemany("INSERT INTO incoming VALUES (?, ?)", versions)
+        existing = """SELECT c.chunk_id FROM incoming AS i JOIN chunks AS c
+                      ON c.source_id=i.source_id AND c.source_version=i.version_id"""
+        if db.execute(existing + " LIMIT 1").fetchone():
+            db.execute(f"DELETE FROM chunks_fts WHERE chunk_id IN ({existing})")
+            db.executemany(
+                "DELETE FROM chunks WHERE source_id=? AND source_version=?", versions
             )
-            for chunk in chunks:
-                db.execute(
-                    """
-                    INSERT INTO chunks(
-                        chunk_id, source_id, source_version, content_sha256,
-                        text, position, citation_json, metadata_json, chunk_json, active
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                    """,
-                    (
-                        chunk.chunk_id,
-                        chunk.source_id,
-                        chunk.source_version,
-                        chunk.content_sha256,
-                        chunk.text,
-                        chunk.order,
-                        chunk.citation.model_dump_json(),
-                        json.dumps(chunk.metadata, ensure_ascii=False),
-                        chunk.model_dump_json(),
-                    ),
+
+    @staticmethod
+    def _insert_chunks(db: sqlite3.Connection, chunks: Sequence[Chunk]) -> None:
+        db.executemany(
+            """
+            INSERT INTO chunks(
+                chunk_id, source_id, source_version, content_sha256,
+                text, position, citation_json, metadata_json, chunk_json, active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            (
+                (
+                    chunk.chunk_id,
+                    chunk.source_id,
+                    chunk.source_version,
+                    chunk.content_sha256,
+                    chunk.text,
+                    chunk.order,
+                    chunk.citation.model_dump_json(),
+                    json.dumps(chunk.metadata, ensure_ascii=False),
+                    chunk.model_dump_json(),
                 )
-                db.execute(
-                    "INSERT INTO chunks_fts(chunk_id, title, section, text) VALUES (?, ?, ?, ?)",
-                    (
-                        chunk.chunk_id,
-                        segment_for_fts(chunk.citation.title),
-                        segment_for_fts(" / ".join(chunk.section_path)),
-                        segment_for_fts(chunk.text),
-                    ),
+                for chunk in chunks
+            ),
+        )
+
+    @staticmethod
+    def _fts_row(chunk: Chunk) -> tuple[str, str, str, str]:
+        return (
+            chunk.chunk_id,
+            segment_for_fts(chunk.citation.title),
+            segment_for_fts(" / ".join(chunk.section_path)),
+            segment_for_fts(chunk.text),
+        )
+
+    @staticmethod
+    def _index_versions(db: sqlite3.Connection) -> dict[str, str]:
+        return dict(
+            db.execute(
+                "SELECT key, value_json FROM settings "
+                "WHERE key IN ('active_tfidf_version', 'active_graph_version')"
+            )
+        )
+
+    def index_base(self, source_ids: Sequence[str]) -> IndexBase:
+        """Read both indexes' inputs from one snapshot, excluding all incoming sources."""
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            db.execute("CREATE TEMP TABLE incoming(source_id TEXT PRIMARY KEY)")
+            db.executemany("INSERT INTO incoming VALUES (?)", ((key,) for key in source_ids))
+            versions = self._index_versions(db)
+            chunks = tuple(
+                Chunk.model_validate_json(row[0])
+                for row in db.execute(
+                    "SELECT chunk_json FROM chunks WHERE active=1 "
+                    "AND source_id NOT IN (SELECT source_id FROM incoming) "
+                    "ORDER BY source_id, position"
                 )
+            )
+            symbols = tuple(
+                CodeSymbol.model_validate_json(row[0])
+                for row in db.execute(
+                    "SELECT symbol_json FROM code_symbols WHERE active=1 "
+                    "AND source_id NOT IN (SELECT source_id FROM incoming) "
+                    "ORDER BY source_id, symbol_id"
+                )
+            )
+            return IndexBase(versions, chunks, symbols)
+
+    def publish_batch(
+        self,
+        batch: Sequence[PreparedDocument],
+        tfidf_version: str,
+        graph_version: str,
+        *,
+        expected_versions: dict[str, str],
+        job_lease: tuple[str, str] | None = None,
+    ) -> None:
+        """Commit documents, FTS rows and both local index pointers together."""
+        versions = [(item.document.source_id, item.document.version_id) for item in batch]
+        with closing(self.connect()) as db:
+            # Tokenize before taking the main database's write lock. The connection-local
+            # table can spill to disk, and is discarded even when publication fails.
+            db.execute("CREATE TEMP TABLE pending_fts(chunk_id, title, section, text)")
+            db.execute("BEGIN")
+            db.executemany(
+                "INSERT INTO pending_fts VALUES (?, ?, ?, ?)",
+                (self._fts_row(chunk) for item in batch for chunk in item.chunks),
+            )
+            db.commit()
+            with self._write_transaction(db):
+                if job_lease is not None and not db.execute(
+                    "SELECT 1 FROM jobs WHERE job_id=? AND owner=? AND status='running'",
+                    job_lease,
+                ).fetchone():
+                    raise JobLeaseLostError(f"Job lease lost: {job_lease[0]}")
+                if self._index_versions(db) != expected_versions:
+                    raise IndexChangedError("Active index changed during ingestion")
+                self._delete_chunks(db, versions)
+                for item, (source_id, version_id) in zip(batch, versions, strict=True):
+                    self._upsert_document(db, item.document)
+                    self._replace_elements(db, source_id, version_id, item.elements)
+                    self._replace_code_symbols(db, source_id, version_id, item.symbols)
+                    self._insert_chunks(db, item.chunks)
+                    self._activate_version(db, source_id, version_id)
+                db.execute(
+                    "INSERT INTO chunks_fts(chunk_id, title, section, text) "
+                    "SELECT chunk_id, title, section, text FROM pending_fts"
+                )
+                self._publish_indexes(db, tfidf_version, graph_version)
 
     def publish_version(
         self,
@@ -339,74 +487,43 @@ class MetadataStore:
         tfidf_version: str,
         graph_version: str,
     ) -> None:
-        now = datetime.now(UTC).isoformat()
         with self.transaction() as db:
-            exists = db.execute(
-                "SELECT 1 FROM documents WHERE source_id=? AND version_id=?",
-                (source_id, version_id),
-            ).fetchone()
-            if not exists:
-                raise KeyError(f"Unknown document version: {source_id}/{version_id}")
-            db.execute("UPDATE documents SET active=0 WHERE source_id=?", (source_id,))
-            db.execute(
-                "UPDATE documents SET active=1 WHERE source_id=? AND version_id=?",
-                (source_id, version_id),
-            )
-            db.execute("UPDATE elements SET active=0 WHERE source_id=?", (source_id,))
-            db.execute(
-                "UPDATE elements SET active=1 WHERE source_id=? AND source_version=?",
-                (source_id, version_id),
-            )
-            db.execute("UPDATE code_symbols SET active=0 WHERE source_id=?", (source_id,))
-            db.execute(
-                "UPDATE code_symbols SET active=1 WHERE source_id=? AND source_version=?",
-                (source_id, version_id),
-            )
-            db.execute("UPDATE chunks SET active=0 WHERE source_id=?", (source_id,))
-            db.execute(
-                "UPDATE chunks SET active=1 WHERE source_id=? AND source_version=?",
-                (source_id, version_id),
-            )
-            settings = (
+            self._activate_version(db, source_id, version_id)
+            self._publish_indexes(db, tfidf_version, graph_version)
+
+    @staticmethod
+    def _publish_indexes(db: sqlite3.Connection, tfidf_version: str, graph_version: str) -> None:
+        now = datetime.now(UTC).isoformat()
+        db.executemany(
+            """
+            INSERT INTO settings(key, value_json, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json=excluded.value_json, updated_at=excluded.updated_at
+            """,
+            (
                 ("active_tfidf_version", json.dumps(tfidf_version), now),
                 ("active_graph_version", json.dumps(graph_version), now),
-            )
-            db.executemany(
-                """
-                INSERT INTO settings(key, value_json, updated_at) VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
-                    value_json=excluded.value_json, updated_at=excluded.updated_at
-                """,
-                settings,
-            )
+            ),
+        )
 
     def activate_version(self, source_id: str, version_id: str) -> None:
         with self.transaction() as db:
-            exists = db.execute(
-                "SELECT 1 FROM documents WHERE source_id=? AND version_id=?",
-                (source_id, version_id),
-            ).fetchone()
-            if not exists:
-                raise KeyError(f"Unknown document version: {source_id}/{version_id}")
-            db.execute("UPDATE documents SET active=0 WHERE source_id=?", (source_id,))
+            self._activate_version(db, source_id, version_id)
+
+    @staticmethod
+    def _activate_version(db: sqlite3.Connection, source_id: str, version_id: str) -> None:
+        db.execute("UPDATE documents SET active=0 WHERE source_id=? AND active=1", (source_id,))
+        activated = db.execute(
+            "UPDATE documents SET active=1 WHERE source_id=? AND version_id=?",
+            (source_id, version_id),
+        )
+        if not activated.rowcount:
+            raise KeyError(f"Unknown document version: {source_id}/{version_id}")
+        for table in ("elements", "code_symbols", "chunks"):
             db.execute(
-                "UPDATE documents SET active=1 WHERE source_id=? AND version_id=?",
-                (source_id, version_id),
-            )
-            db.execute("UPDATE elements SET active=0 WHERE source_id=?", (source_id,))
-            db.execute(
-                "UPDATE elements SET active=1 WHERE source_id=? AND source_version=?",
-                (source_id, version_id),
-            )
-            db.execute("UPDATE code_symbols SET active=0 WHERE source_id=?", (source_id,))
-            db.execute(
-                "UPDATE code_symbols SET active=1 WHERE source_id=? AND source_version=?",
-                (source_id, version_id),
-            )
-            db.execute("UPDATE chunks SET active=0 WHERE source_id=?", (source_id,))
-            db.execute(
-                "UPDATE chunks SET active=1 WHERE source_id=? AND source_version=?",
-                (source_id, version_id),
+                f"UPDATE {table} SET active=(source_version=?) "
+                "WHERE source_id=? AND (active=1 OR source_version=?)",
+                (version_id, source_id, version_id),
             )
 
     def active_code_symbols(
@@ -419,7 +536,7 @@ class MetadataStore:
             query += " AND source_id != ?"
             parameters.append(excluding_source)
         query += " ORDER BY source_id, symbol_id"
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             rows = db.execute(query, parameters).fetchall()
         return tuple(CodeSymbol.model_validate_json(row["symbol_json"]) for row in rows)
 
@@ -430,7 +547,7 @@ class MetadataStore:
             query += " AND source_id != ?"
             parameters.append(excluding_source)
         query += " ORDER BY source_id, position"
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             rows = db.execute(query, parameters).fetchall()
         return tuple(Chunk.model_validate_json(row["chunk_json"]) for row in rows)
 
@@ -438,7 +555,7 @@ class MetadataStore:
         if not chunk_ids:
             return {}
         placeholders = ",".join("?" for _ in chunk_ids)
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             rows = db.execute(
                 f"SELECT chunk_id, chunk_json FROM chunks WHERE active=1 "
                 f"AND chunk_id IN ({placeholders})",
@@ -458,7 +575,7 @@ class MetadataStore:
         if not tokens:
             return []
         expression = " OR ".join(f'"{token}"' for token in tokens)
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             rows = db.execute(
                 """
                 SELECT f.chunk_id, bm25(chunks_fts, 0.0, 2.0, 1.0) AS score
@@ -479,7 +596,7 @@ class MetadataStore:
         已有行的索引内容就作废了——`replace_chunks` 只会重写被重新导入的文档。
         本方法把全部块的 FTS 行按新规则重刷一遍，返回重刷的块数。
         """
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             rows = db.execute("SELECT chunk_id FROM chunks").fetchall()
         total = 0
         for start in range(0, len(rows), batch_size):
@@ -514,7 +631,7 @@ class MetadataStore:
 
     def list_documents(self, active_only: bool = True) -> list[dict[str, Any]]:
         where = "WHERE active=1" if active_only else ""
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             rows = db.execute(f"SELECT * FROM documents {where} ORDER BY title").fetchall()
         return [dict(row) for row in rows]
 
@@ -526,7 +643,7 @@ class MetadataStore:
         offset: int = 0,
         limit: int = 100,
     ) -> dict[str, Any] | None:
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             document = db.execute(
                 """
                 SELECT * FROM documents
@@ -586,7 +703,7 @@ class MetadataStore:
         }
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             row = db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         return dict(row) if row else None
 
@@ -603,7 +720,7 @@ class MetadataStore:
             )
 
     def get_setting(self, key: str, default: Any = None) -> Any:
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             row = db.execute("SELECT value_json FROM settings WHERE key=?", (key,)).fetchone()
         return json.loads(row["value_json"]) if row else default
 

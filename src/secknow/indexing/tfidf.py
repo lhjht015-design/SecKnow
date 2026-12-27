@@ -4,6 +4,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import jieba
 import joblib
@@ -91,24 +92,27 @@ class TfidfIndex:
         if self.matrix is None or self.version is None:
             raise RuntimeError("TF-IDF index is not fitted")
         target = directory / self.version
-        temporary = directory / f".{self.version}.partial"
-        temporary.mkdir(parents=True, exist_ok=True)
-        sparse.save_npz(temporary / "matrix.npz", self.matrix, compressed=True)
-        joblib.dump(self.vectorizer, temporary / "vectorizer.joblib")
-        (temporary / "manifest.json").write_text(
-            json.dumps(
-                {"version": self.version, "chunk_ids": self.chunk_ids},
-                ensure_ascii=False,
-                sort_keys=True,
-            ),
-            encoding="utf-8",
-        )
-        if target.exists():
-            for path in temporary.iterdir():
-                path.unlink()
-            temporary.rmdir()
+        if target.is_dir():
             return target
-        temporary.replace(target)
+        directory.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=directory) as staging:
+            temporary = Path(staging)
+            sparse.save_npz(temporary / "matrix.npz", self.matrix, compressed=True)
+            joblib.dump(self.vectorizer, temporary / "vectorizer.joblib")
+            (temporary / "manifest.json").write_text(
+                json.dumps(
+                    {"version": self.version, "chunk_ids": self.chunk_ids},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+                encoding="utf-8",
+            )
+            try:
+                temporary.rename(target)
+            except OSError:
+                # A concurrent builder may have published the identical snapshot.
+                if not target.is_dir():
+                    raise
         return target
 
     @classmethod

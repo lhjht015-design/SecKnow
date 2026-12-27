@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -21,7 +22,7 @@ from secknow.ingestion.document_parser import (
 )
 from secknow.ingestion.text_parser import parse_docx, parse_markdown, parse_plain
 from secknow.models.bge import BgeM3Encoder
-from secknow.stores.metadata import MetadataStore
+from secknow.stores.metadata import IndexChangedError, MetadataStore, PreparedDocument
 from secknow.stores.milvus import MilvusStore
 from secknow.stores.neo4j import Neo4jStore
 
@@ -78,14 +79,19 @@ class IngestionPipeline:
         )
 
     def ingest_path(self, path: Path) -> IngestionResult:
-        document = self.discovery.inspect(path)
-        self.store.upsert_document(document, active=False)
+        return self.publish([self.prepare_path(path)])[0]
+
+    def ingest_all(self) -> tuple[IngestionResult, ...]:
+        return self.publish([self._prepare(doc) for doc in self.discovery.iter_documents()])
+
+    def prepare_path(self, path: Path) -> PreparedDocument:
+        return self._prepare(self.discovery.inspect(path))
+
+    def _prepare(self, document: SourceDocument) -> PreparedDocument:
         elements = self._parse(document)
         if not elements:
             raise ValueError(f"Document produced no indexable elements: {document.relative_path}")
-        self.store.replace_elements(document.source_id, document.version_id, elements)
         symbols = self._symbols(document, elements)
-        self.store.replace_code_symbols(document.source_id, document.version_id, symbols)
         warning_list = _quarantine_warnings(elements)
         try:
             chunks = self.chunker.chunk(
@@ -100,13 +106,40 @@ class IngestionPipeline:
             chunks = self.chunker.chunk(document, elements, None)
         if not chunks:
             raise ValueError(f"Document produced no chunks: {document.relative_path}")
-        self.store.replace_chunks(document.source_id, document.version_id, chunks)
+        return PreparedDocument(document, elements, symbols, chunks, tuple(warning_list))
 
-        candidate_chunks = (*self.store.active_chunks(excluding_source=document.source_id), *chunks)
-        candidate_symbols = (
-            *self.store.active_code_symbols(excluding_source=document.source_id),
-            *symbols,
-        )
+    def publish(
+        self,
+        batch: Sequence[PreparedDocument],
+        *,
+        job_lease: tuple[str, str] | None = None,
+    ) -> tuple[IngestionResult, ...]:
+        """Build one snapshot for the batch. Retry once if another writer published first."""
+        if not batch:
+            return ()
+        sources = [item.document.source_id for item in batch]
+        if len(set(sources)) != len(sources):
+            raise ValueError("Duplicate document source in batch")
+        try:
+            return self._publish(batch, sources, job_lease)
+        except IndexChangedError:
+            # A retry must not overwrite a newer edit to one of these same files.
+            for item in batch:
+                latest = self.discovery.inspect(Path(item.document.absolute_path))
+                if latest.version_id != item.document.version_id:
+                    raise IndexChangedError(f"Document changed: {latest.relative_path}") from None
+        return self._publish(batch, sources, job_lease)
+
+    def _publish(
+        self,
+        batch: Sequence[PreparedDocument],
+        sources: Sequence[str],
+        job_lease: tuple[str, str] | None,
+    ) -> tuple[IngestionResult, ...]:
+        base = self.store.index_base(sources)
+        candidate_chunks = (*base.chunks, *(chunk for item in batch for chunk in item.chunks))
+        candidate_symbols = (*base.symbols, *(symbol for item in batch for symbol in item.symbols))
+        warning_list: list[str] = []
         tfidf = TfidfIndex()
         tfidf_version = tfidf.fit(candidate_chunks)
         tfidf.save(self.settings.data_root / "tfidf")
@@ -134,43 +167,34 @@ class IngestionPipeline:
                 threshold=self.settings.semantic_edge_threshold,
                 block_size=self.settings.semantic_edge_block_size,
             )
-        graph_path = self.settings.data_root / "graph" / f"{tfidf_version}.json.gz"
-        graph_version = graph.save(graph_path)
-        final_graph_path = self.settings.data_root / "graph" / f"{graph_version}.json.gz"
-        if final_graph_path != graph_path:
-            graph_path.replace(final_graph_path)
+        graph_dir = self.settings.data_root / "graph"
+        graph_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=graph_dir) as staging:
+            graph_path = Path(staging) / "graph.json.gz"
+            graph_version = graph.save(graph_path)
+            graph_path.replace(graph_dir / f"{graph_version}.json.gz")
 
-        vectors_written = False
+        self.store.publish_batch(
+            batch,
+            tfidf_version,
+            graph_version,
+            expected_versions=base.versions,
+            job_lease=job_lease,
+        )
+
+        # External mirrors are optional. Never remove old vectors before a local commit.
+        vector_warnings: dict[str, str] = {}
         if dense is not None and sparse is not None:
             if not self.milvus.healthy():
                 warning_list.append("Milvus 不可用，跳过向量写入")
             else:
-                try:
-                    current_start = len(candidate_chunks) - len(chunks)
-                    self.milvus.upsert(
-                        chunks,
-                        dense[current_start:],
-                        sparse[current_start:],
-                    )
-                    vectors_written = True
-                except (RuntimeError, FileNotFoundError, MemoryError, OSError) as error:
-                    warning_list.append(f"向量写入降级：{type(error).__name__}")
-
-        self.store.publish_version(
-            document.source_id,
-            document.version_id,
-            tfidf_version,
-            graph_version,
-        )
-
-        if vectors_written:
-            try:
-                self.milvus.delete_source_versions_except(
-                    document.source_id,
-                    document.version_id,
-                )
-            except Exception as error:
-                warning_list.append(f"旧向量清理降级：{type(error).__name__}")
+                start = len(base.chunks)
+                for item in batch:
+                    end = start + len(item.chunks)
+                    issue = self._sync_vectors(item, dense[start:end], sparse[start:end])
+                    if issue:
+                        vector_warnings[item.document.source_id] = issue
+                    start = end
 
         if self.settings.infrastructure_enabled:
             neo4j = Neo4jStore(
@@ -188,21 +212,41 @@ class IngestionPipeline:
             finally:
                 neo4j.close()
 
-        return IngestionResult(
-            document,
-            elements,
-            symbols,
-            chunks,
-            tfidf_version,
-            graph_version,
-            tuple(warning_list),
-        )
-
-    def ingest_all(self) -> tuple[IngestionResult, ...]:
         results: list[IngestionResult] = []
-        for document in self.discovery.discover():
-            results.append(self.ingest_path(Path(document.absolute_path)))
+        for item in batch:
+            warnings = [*item.warnings, *warning_list]
+            if issue := vector_warnings.get(item.document.source_id):
+                warnings.append(issue)
+            results.append(
+                IngestionResult(
+                    item.document,
+                    item.elements,
+                    item.symbols,
+                    item.chunks,
+                    tfidf_version,
+                    graph_version,
+                    tuple(warnings),
+                )
+            )
         return tuple(results)
+
+    def _sync_vectors(
+        self,
+        item: PreparedDocument,
+        dense: np.ndarray,
+        sparse: Sequence[dict[int, float]],
+    ) -> str | None:
+        try:
+            self.milvus.upsert(item.chunks, dense, sparse)
+        except Exception as error:
+            return f"向量写入降级：{type(error).__name__}"
+        try:
+            self.milvus.delete_source_versions_except(
+                item.document.source_id, item.document.version_id
+            )
+        except Exception as error:
+            return f"旧向量清理降级：{type(error).__name__}"
+        return None
 
     def _parse(self, document: SourceDocument) -> tuple[ParsedElement, ...]:
         if document.format is DocumentFormat.PDF:

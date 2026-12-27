@@ -56,13 +56,15 @@ class DocumentDiscovery:
         return resolved
 
     def discover(self) -> list[SourceDocument]:
-        documents: list[SourceDocument] = []
-        for path in self._iter_candidates():
+        return list(self.iter_documents())
+
+    def iter_documents(self) -> Iterator[SourceDocument]:
+        paths = sorted(self._iter_candidates(), key=lambda path: path.as_posix().casefold())
+        for path in paths:
             try:
-                documents.append(self.inspect(path))
+                yield self.inspect(path)
             except (OSError, UnsupportedDocument, UnsafeCorpusPath):
                 continue
-        return sorted(documents, key=lambda item: item.relative_path.casefold())
 
     def _iter_candidates(self) -> Iterator[Path]:
         for path in self.root.rglob("*"):

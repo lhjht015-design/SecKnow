@@ -15,9 +15,11 @@ from typing import Any
 from secknow.api.security import indexable_files
 from secknow.config import Settings, get_settings
 from secknow.ingestion.pipeline import IngestionPipeline
-from secknow.stores.metadata import JobLeaseLostError, MetadataStore
+from secknow.stores.metadata import JobLeaseLostError, MetadataStore, PreparedDocument
 
 LOGGER = logging.getLogger("secknow.worker")
+_BATCH_DOCUMENTS = 64
+_BATCH_CHUNKS = 2000
 
 
 class Worker:
@@ -102,14 +104,19 @@ class Worker:
             targets = [self._resolve_path(str(path)) for path in raw_paths]
         else:
             targets = [self._resolve_path(str(payload.get("path", ".")))]
-        discovered = [path for target in targets for path in indexable_files(target, recursive)]
-        files = list(dict.fromkeys(discovered))
+        files = list(
+            dict.fromkeys(
+                path for target in targets for path in indexable_files(target, recursive)
+            )
+        )
         if not files:
             raise ValueError("No supported documents found")
-        warnings: list[str] = []
+        warnings = 0
         failures: list[str] = []
         succeeded = 0
         total = len(files)
+        batch: list[PreparedDocument] = []
+        chunk_count = 0
         for index, path in enumerate(files, 1):
             if lease_lost.is_set():
                 raise JobLeaseLostError(f"Job lease lost: {job_id}")
@@ -118,7 +125,7 @@ class Worker:
                     job_id,
                     status="queued",
                     stage="interrupted",
-                    progress=(index - 1) / total,
+                    progress=(index - 1 - len(batch)) / total,
                     owner=self.owner,
                 )
                 return
@@ -129,22 +136,29 @@ class Worker:
                 owner=self.owner,
             )
             try:
-                result = self.pipeline.ingest_path(path)
-            except (JobLeaseLostError, KeyboardInterrupt):
+                item = self.pipeline.prepare_path(path)
+            except JobLeaseLostError:
                 raise
             except Exception as error:
                 LOGGER.exception("Document %s failed", path)
                 failures.append(f"{path.name}: {type(error).__name__}: {error}")
             else:
-                succeeded += 1
-                warnings.extend(result.warnings)
+                batch.append(item)
+                chunk_count += len(item.chunks)
+            if not batch or (
+                index < total and len(batch) < _BATCH_DOCUMENTS and chunk_count < _BATCH_CHUNKS
+            ):
+                continue
             if lease_lost.is_set():
                 raise JobLeaseLostError(f"Job lease lost: {job_id}")
-            self.store.update_job(
-                job_id,
-                progress=index / total,
-                owner=self.owner,
+            self.store.update_job(job_id, stage="indexing", owner=self.owner)
+            warnings += sum(
+                len(result.warnings)
+                for result in self.pipeline.publish(batch, job_lease=(job_id, self.owner))
             )
+            succeeded += len(batch)
+            batch.clear()
+            chunk_count = 0
         if failures and not succeeded:
             self.store.update_job(
                 job_id,
@@ -155,7 +169,7 @@ class Worker:
                 owner=self.owner,
             )
             return
-        issue_count = len(warnings) + len(failures)
+        issue_count = warnings + len(failures)
         self.store.update_job(
             job_id,
             status="succeeded",

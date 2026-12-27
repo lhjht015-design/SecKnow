@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from secknow.config import RuntimeMode, Settings
-from secknow.stores.metadata import JobLeaseLostError, MetadataStore
+from secknow.stores.metadata import JobLeaseLostError, MetadataStore, PreparedDocument
 from secknow.worker import Worker
 
 
@@ -71,7 +71,9 @@ def test_worker_rejects_path_escape_without_reading_it(tmp_path: Path) -> None:
     assert "relative" in job["error"]
 
 
-def test_worker_continues_after_one_document_fails(tmp_path: Path) -> None:
+def test_worker_continues_after_one_document_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     corpus = tmp_path / "corpus"
     data = tmp_path / "data"
     corpus.mkdir()
@@ -94,20 +96,21 @@ def test_worker_continues_after_one_document_fails(tmp_path: Path) -> None:
     worker = Worker(settings, owner="test-worker")
     attempted: list[str] = []
 
-    class PartialPipeline:
-        @staticmethod
-        def ingest_path(path: Path) -> object:
-            attempted.append(path.name)
-            if path.name == "bad.txt":
-                raise ValueError("fixture parse failure")
-            return type("Result", (), {"warnings": ()})()
+    prepare = worker.pipeline.prepare_path
 
-    worker.pipeline = PartialPipeline()  # type: ignore[assignment]
+    def partial_prepare(path: Path) -> PreparedDocument:
+        attempted.append(path.name)
+        if path.name == "bad.txt":
+            raise ValueError("fixture parse failure")
+        return prepare(path)
+
+    monkeypatch.setattr(worker.pipeline, "prepare_path", partial_prepare)
     assert worker.run_once() is True
 
     job = store.get_job("job-partial")
     assert job is not None
     assert attempted == ["bad.txt", "good.txt"]
+    assert [item["relative_path"] for item in store.list_documents()] == ["good.txt"]
     assert job["status"] == "succeeded"
     assert job["stage"] == "completed-with-1-issues"
     assert "bad.txt: ValueError: fixture parse failure" in job["error"]
@@ -171,7 +174,9 @@ def test_duplicate_jobs_are_reused_and_legacy_queue_is_superseded(tmp_path: Path
     assert legacy["stage"] == "superseded"
 
 
-def test_worker_does_not_overwrite_job_after_lease_takeover(tmp_path: Path) -> None:
+def test_worker_does_not_overwrite_job_after_lease_takeover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     corpus = tmp_path / "corpus"
     data = tmp_path / "data"
     corpus.mkdir()
@@ -193,19 +198,18 @@ def test_worker_does_not_overwrite_job_after_lease_takeover(tmp_path: Path) -> N
     store.create_job("job-takeover", "ingest", {"path": "guide.txt", "recursive": False})
     worker = Worker(settings, owner="worker-old")
 
-    class TakeoverPipeline:
-        @staticmethod
-        def ingest_path(_path: Path) -> object:
-            with store.transaction() as db:
-                db.execute(
-                    "UPDATE jobs SET owner='worker-new' WHERE job_id='job-takeover'"
-                )
-            return type("Result", (), {"warnings": ()})()
+    prepare = worker.pipeline.prepare_path
 
-    worker.pipeline = TakeoverPipeline()  # type: ignore[assignment]
+    def takeover_prepare(path: Path) -> PreparedDocument:
+        with store.transaction() as db:
+            db.execute("UPDATE jobs SET owner='worker-new' WHERE job_id='job-takeover'")
+        return prepare(path)
+
+    monkeypatch.setattr(worker.pipeline, "prepare_path", takeover_prepare)
     assert worker.run_once() is True
 
     job = store.get_job("job-takeover")
     assert job is not None
     assert job["status"] == "running"
     assert job["owner"] == "worker-new"
+    assert not store.list_documents()
