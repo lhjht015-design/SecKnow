@@ -1,4 +1,4 @@
-"""Student-facing search across local documents and packaged study notes."""
+"""Search local documents and an optional private study catalog."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from pydantic import BaseModel, HttpUrl, TypeAdapter
 
 from secknow.domain.ids import normalize_text, sha256_bytes, stable_id
 from secknow.domain.models import Chunk, Citation, SearchHit, SearchResponse
+from secknow.retrieval.questions import Focus, concept_matches, graph_support, library_focus
 from secknow.retrieval.regroup import deduplicate
 from secknow.retrieval.reranker import RankedChunk
 from secknow.retrieval.service import RetrievalService
@@ -58,9 +59,15 @@ class Note(BaseModel, frozen=True):
         )
 
 
-@lru_cache(maxsize=1)
-def study_notes() -> tuple[Note, ...]:
-    path = Path(__file__).with_name("study_notes.json")
+def study_notes(root: Path) -> tuple[Note, ...]:
+    path = root / "study_notes.json"
+    if not path.is_file():
+        return ()
+    return _read_notes(path, path.stat().st_mtime_ns)
+
+
+@lru_cache(maxsize=4)
+def _read_notes(path: Path, _mtime: int) -> tuple[Note, ...]:
     return TypeAdapter(tuple[Note, ...]).validate_json(path.read_bytes())
 
 
@@ -75,9 +82,9 @@ def _terms(text: str) -> list[str]:
     return [term for term in tokens if len(term) > 1][:24]
 
 
-def _notes(query: str, *, browse: bool) -> list[SearchHit]:
+def _notes(query: str, root: Path, *, browse: bool) -> list[SearchHit]:
     matches = []
-    for note in study_notes():
+    for note in study_notes(root):
         title = normalize_text(note.title).casefold()
         aliases = [alias.casefold() for alias in note.aliases]
         if browse and query == title:
@@ -179,6 +186,7 @@ def search_library(
     top_k: int | None = None,
     *,
     include_notes: bool = True,
+    plan: Focus | None = None,
 ) -> SearchResponse:
     started = time.perf_counter()
     limit = top_k if top_k is not None else service.settings.result_top_k
@@ -207,11 +215,18 @@ def search_library(
     else:
         if not core:
             raise ValueError("请输入关键词")
-        hits = _notes(core.casefold(), browse=browse) if include_notes else []
+        plan = plan or library_focus(service, query)
+        lookup = plan.stem if plan else core.casefold()
+        hits = _notes(lookup, service.settings.data_root, browse=browse) if include_notes else []
         if not browse:
-            response = service.search(core, min(50, pool))
+            seek = " ".join(plan.terms) if plan else core
+            response = service.search(seek, min(50, pool))
             warnings = response.warnings
-            hits += _rank_documents(response.hits, core.casefold())
+            documents = _rank_documents(response.hits, seek.casefold())
+            if plan:
+                documents = concept_matches(service, documents, plan)
+                documents = graph_support(service, documents, plan)
+            hits += documents
     results = _select(hits, limit, diversify=not book)
     return SearchResponse(
         query=query.strip(),

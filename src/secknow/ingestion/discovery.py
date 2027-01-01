@@ -33,6 +33,12 @@ MAGIC = {
 }
 PIPELINE_VERSION = "pipeline-v2"
 
+# Plain-text exports only. Source files are read as text and never executed.
+for _extension in (".log", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml", ".rst",
+                   ".sql", ".java", ".c", ".cpp", ".js", ".ts", ".go", ".rs"):
+    SUPPORTED_FORMATS[_extension] = DocumentFormat.TEXT
+    MEDIA_TYPES[_extension] = "text/plain"
+
 
 def indexable_files(path: Path, recursive: bool) -> list[Path]:
     if path.is_file():
@@ -42,6 +48,7 @@ def indexable_files(path: Path, recursive: bool) -> list[Path]:
         item
         for item in iterator
         if item.is_file() and item.suffix.casefold() in SUPPORTED_FORMATS
+        and ".secknow-media" not in item.parts
     )
 
 
@@ -89,7 +96,8 @@ class DocumentDiscovery:
 
     def _iter_candidates(self) -> Iterator[Path]:
         for path in self.root.rglob("*"):
-            if path.is_file() and path.suffix.casefold() in SUPPORTED_FORMATS:
+            if (path.is_file() and path.suffix.casefold() in SUPPORTED_FORMATS
+                    and ".secknow-media" not in path.parts):
                 yield path
 
     def inspect(self, path: Path) -> SourceDocument:

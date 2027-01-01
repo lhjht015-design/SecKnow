@@ -69,8 +69,8 @@ class Settings(BaseSettings):
     reranker_enabled: bool = True
 
     llm_enabled: bool = False
-    llm_base_url: str = "http://127.0.0.1:11434/v1"
-    llm_model: str = "phi4"
+    llm_base_url: str = "http://127.0.0.1:18780/v1"
+    llm_model: str = "edge0"
     llm_api_key: SecretStr = SecretStr("local-only")
     llm_timeout_seconds: float = Field(default=120.0, ge=1, le=600)
 

@@ -47,6 +47,7 @@ def capability_report(
     tfidf_ready: bool = False,
     graph_ready: bool = False,
     milvus_ready: bool | None = None,
+    local_dense_ready: bool = False,
 ) -> dict[str, Any]:
     bge_ready = package_available("FlagEmbedding") and model_directory_ready(
         settings.bge_model_path
@@ -81,13 +82,11 @@ def capability_report(
         "tfidf": tfidf_ready,
         "deterministic_reasoning": graph_ready,
     }
-    semantic_stack_installed = bool(
-        settings.semantic_enabled and bge_ready and capabilities["milvus_driver"]
-    )
+    semantic_stack_installed = bool(settings.semantic_enabled and bge_ready)
     effective_semantic_enabled = (
         semantic_stack_installed
         if milvus_ready is None
-        else semantic_stack_installed and milvus_ready
+        else semantic_stack_installed and (milvus_ready or local_dense_ready)
     )
     return {
         "capabilities": capabilities,

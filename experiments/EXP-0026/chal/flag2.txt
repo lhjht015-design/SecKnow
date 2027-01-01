@@ -1,1 +1,0 @@
-flag{blackbox_e3df9fd130}

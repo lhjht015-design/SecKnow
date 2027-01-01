@@ -57,11 +57,11 @@ class LocalDenseStore:
         if version == self._loaded_version and self._matrix is not None:
             return True
         # 同一个版本加载失败过就不再重试，避免每次检索都读一遍坏文件
+        path = self._path_for(version)
         if version == self._failed_version:
             return False
-        path = self._path_for(version)
         if not path.is_file():
-            self._failed_version = version
+            # Setup can create the first snapshot for an already active TF-IDF index.
             return False
         try:
             with np.load(path, allow_pickle=False) as payload:

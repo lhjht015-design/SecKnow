@@ -8,6 +8,7 @@ from threading import RLock
 from typing import Annotated, Any
 
 import fitz
+import httpx
 from fastapi import APIRouter, File, Form, HTTPException, Path, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 
@@ -25,11 +26,13 @@ from secknow.api.schemas import (
     StoreDependency,
 )
 from secknow.api.security import media_type_for, parse_json_fields, resolve_corpus_path
+from secknow.api.setup import configured_llm, local_control
 from secknow.config import RuntimeMode, Settings
 from secknow.ingestion.discovery import SUPPORTED_FORMATS, document_version
 from secknow.ingestion.quality import validate_upload
 from secknow.models.bge import model_directory_ready
 from secknow.retrieval.library import search_library, study_notes
+from secknow.retrieval.questions import library_focus
 from secknow.retrieval.service import RetrievalService
 from secknow.runtime import capability_report
 from secknow.solving.service import recommend as recommend_chains
@@ -89,9 +92,13 @@ def safe_config(settings: SettingsDependency, store: StoreDependency) -> dict[st
         )
         milvus_ready = milvus.healthy()
         milvus_status = "ok" if milvus_ready else "unavailable"
+    active = store.get_setting("active_tfidf_version")
     report = capability_report(
         settings,
-        tfidf_ready=bool(store.get_setting("active_tfidf_version")),
+        tfidf_ready=bool(active),
+        local_dense_ready=bool(
+            active and (settings.data_root / "dense" / f"{active}.npz").is_file()
+        ),
         graph_ready=bool(store.get_setting("active_graph_version")),
         milvus_ready=milvus_ready,
     )
@@ -99,7 +106,7 @@ def safe_config(settings: SettingsDependency, store: StoreDependency) -> dict[st
         "mode": settings.mode.value,
         "offline": settings.offline,
         "semantic_enabled": settings.semantic_enabled,
-        "generative_enabled": settings.generative_enabled,
+        "generative_enabled": configured_llm(settings, store).generative_enabled,
         "reranker_enabled": settings.reranker_enabled,
         "corpus_root": str(settings.corpus_root),
         "result_top_k": settings.result_top_k,
@@ -177,9 +184,9 @@ def rollback_snapshot(
 
 
 @router.get("/study", tags=["documents"])
-def study_catalog() -> dict[str, list[str]]:
+def study_catalog(settings: SettingsDependency) -> dict[str, list[str]]:
     groups: dict[str, list[str]] = {}
-    for note in study_notes():
+    for note in study_notes(settings.data_root):
         groups.setdefault(note.group, []).append(note.title)
     return groups
 
@@ -349,11 +356,13 @@ def job(job_id: str, store: StoreDependency) -> dict[str, Any]:
 
 
 @router.get("/chunks/{chunk_id}", tags=["search"])
-def get_chunk(chunk_id: str, store: StoreDependency) -> dict[str, Any]:
+def get_chunk(
+    chunk_id: str, store: StoreDependency, settings: SettingsDependency
+) -> dict[str, Any]:
     chunk = store.get_chunks([chunk_id]).get(chunk_id)
     if chunk is None:
         chunk = next(
-            (item for item in (note.to_chunk() for note in study_notes())
+            (item for item in (note.to_chunk() for note in study_notes(settings.data_root))
              if item.chunk_id == chunk_id),
             None,
         )
@@ -413,41 +422,60 @@ def search(
     search_request: SearchRequest,
     request: Request,
     settings: SettingsDependency,
+    store: StoreDependency,
 ) -> dict[str, Any]:
     request_settings = _settings_for_search(settings, search_request.mode)
     service, service_lock = _retrieval_runtime(request, request_settings)
     try:
         with service_lock:
-            response = search_library(service, search_request.query, search_request.top_k)
+            plan = library_focus(service, search_request.query)
+            response = search_library(
+                service, search_request.query, search_request.top_k, plan=plan
+            )
     except (ValueError, sqlite3.OperationalError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     evidence = EvidenceBuilder().build(response)
     payload = response.model_dump(mode="json")
+    if plan:
+        payload["reasoning"] = {
+            "topics": plan.topics,
+            "terms": plan.terms[:8],
+            "calculation": plan.calculation,
+            "links": list(dict.fromkeys(
+                hit.explanation for hit in response.hits
+                if "graph_support" in hit.channels and hit.explanation
+            ))[:3],
+        }
+        if plan.topics and response.hits and not any(
+            "concept" in hit.channels for hit in response.hits
+        ):
+            payload["warnings"].append("当前资料未直接命中推测的考点，以下段落仅供对照。")
     payload["answer"] = evidence.model_dump(mode="json")
     payload["generated_answer"] = None
     if not search_request.use_llm:
         return payload
-    if not request_settings.generative_enabled:
+    generation = configured_llm(settings, store)
+    if not generation.generative_enabled or search_request.mode is RuntimeMode.STRICT_LEXICAL:
         raise HTTPException(status_code=409, detail="local LLM generation is disabled")
     try:
-        payload["generated_answer"] = LocalLlmClient(request_settings).generate(evidence)
-    except (RuntimeError, ValueError, OSError) as error:
-        raise HTTPException(status_code=502, detail=str(error)) from error
+        if evidence.sections:
+            payload["generated_answer"] = LocalLlmClient(generation).generate(evidence)
+        else:
+            payload["warnings"].append("没有匹配的资料，已跳过模型请求。")
+    except (RuntimeError, ValueError, OSError, httpx.HTTPError):
+        payload["warnings"].append("本地模型未能完成回答，已保留自研推理和原文证据。")
     return payload
 
 
 @router.get("/llm/config", tags=["system"])
 def llm_status(settings: SettingsDependency, store: StoreDependency) -> dict[str, Any]:
-    saved = store.get_setting("llm_config", {})
+    effective = configured_llm(settings, store)
     return {
-        "enabled": bool(saved.get("enabled", settings.llm_enabled)),
-        "base_url": str(saved.get("base_url", settings.llm_base_url)),
-        "model": str(saved.get("model", settings.llm_model)),
-        "api_key_configured": bool(
-            store.get_setting("llm_api_key_configured", False)
-            or settings.llm_api_key.get_secret_value()
-        ),
-        "active": settings.generative_enabled,
+        "enabled": effective.llm_enabled,
+        "base_url": effective.llm_base_url,
+        "model": effective.llm_model,
+        "api_key_configured": bool(effective.llm_api_key.get_secret_value()),
+        "active": effective.generative_enabled,
         "cloud_endpoints_allowed": False,
     }
 
@@ -455,27 +483,23 @@ def llm_status(settings: SettingsDependency, store: StoreDependency) -> dict[str
 @router.put("/llm/config", tags=["system"])
 def save_llm_config(
     request: LlmConfigRequest,
+    connection: Request,
     settings: SettingsDependency,
     store: StoreDependency,
 ) -> dict[str, Any]:
-    candidate = settings.model_copy(
-        update={
-            "llm_enabled": request.enabled,
-            "llm_base_url": request.base_url,
-            "llm_model": request.model,
-        }
-    )
+    local_control(connection)
+    candidate = configured_llm(settings, store, request)
     try:
         LocalLlmClient(candidate).validate_endpoint()
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-    store.set_setting(
-        "llm_config",
-        {"enabled": request.enabled, "base_url": request.base_url, "model": request.model},
-    )
+    previous = store.get_setting("llm_config", {})
+    saved = request.model_dump(exclude={"api_key"})
     if request.api_key is not None:
-        store.set_setting("llm_api_key", request.api_key)
-        store.set_setting("llm_api_key_configured", bool(request.api_key))
+        saved["key"] = request.api_key
+    elif previous.get("base_url") == request.base_url and "key" in previous:
+        saved["key"] = previous["key"]
+    store.set_setting("llm_config", saved)
     return llm_status(settings, store)
 
 

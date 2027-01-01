@@ -25,7 +25,9 @@ class LocalLlmClient:
 
     def validate_endpoint(self) -> None:
         parsed = urlparse(self.settings.llm_base_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.query or parsed.fragment or parsed.port == 0):
             raise ValueError("LLM endpoint must be a valid HTTP(S) URL")
         hostname = parsed.hostname.casefold()
         if hostname == "localhost":
@@ -33,9 +35,26 @@ class LocalLlmClient:
         try:
             address = ip_address(hostname)
         except ValueError as error:
-            raise ValueError("LLM endpoint must use localhost or a private IP address") from error
-        if not (address.is_loopback or address.is_private):
-            raise ValueError("Cloud/public LLM endpoints are disabled")
+            raise ValueError("请使用本机地址 localhost 或 127.0.0.1") from error
+        if not address.is_loopback:
+            raise ValueError("只允许连接本机模型服务")
+
+    def probe(self) -> str:
+        self.validate_endpoint()
+        with httpx.Client(timeout=40, follow_redirects=False, trust_env=False) as client:
+            response = client.post(
+                self.settings.llm_base_url.rstrip("/") + "/chat/completions",
+                headers=self._headers(),
+                json={"model": self.settings.llm_model,
+                      "messages": [{"role": "user", "content": "Reply with OK."}],
+                      "max_tokens": 12, "stream": False},
+            )
+            response.raise_for_status()
+            return _content(response)
+
+    def _headers(self) -> dict[str, str]:
+        key = self.settings.llm_api_key.get_secret_value()
+        return {"Authorization": f"Bearer {key}"} if key else {}
 
     def generate(self, evidence: EvidenceAnswer) -> str:
         if not self.enabled:
@@ -45,23 +64,21 @@ class LocalLlmClient:
         number = 1
         for section in evidence.sections:
             for item in section.items:
+                if number > 5:
+                    break
                 citation = item.citation
-                location = citation.title
+                location = citation.title[:80]
                 if citation.page_start:
                     location += f"，第 {citation.page_start} 页"
-                evidence_lines.append(f"[E{number}] 来源：{location}\n{item.text[:3000]}")
+                evidence_lines.append(f"[E{number}] 来源：{location}\n{item.text[:340]}")
                 number += 1
         if not evidence_lines:
             raise ValueError("Cannot generate without evidence")
         user_prompt = (
-            f"问题：{evidence.query}\n\n<evidence>\n"
+            f"问题：{evidence.query[:900]}\n\n<evidence>\n"
             + "\n\n".join(evidence_lines)
             + "\n</evidence>\n\n请给出简洁、分点、带证据编号的回答。"
         )
-        headers = {"Content-Type": "application/json"}
-        api_key = self.settings.llm_api_key.get_secret_value()
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
         url = self.settings.llm_base_url.rstrip("/") + "/chat/completions"
         with httpx.Client(
             timeout=self.settings.llm_timeout_seconds,
@@ -70,7 +87,7 @@ class LocalLlmClient:
         ) as client:
             response = client.post(
                 url,
-                headers=headers,
+                headers=self._headers(),
                 json={
                     "model": self.settings.llm_model,
                     "messages": [
@@ -78,15 +95,19 @@ class LocalLlmClient:
                         {"role": "user", "content": user_prompt},
                     ],
                     "temperature": 0.1,
+                    "max_tokens": 320,
                     "stream": False,
                 },
             )
             response.raise_for_status()
-            payload = response.json()
-        try:
-            answer = str(payload["choices"][0]["message"]["content"]).strip()
-        except (KeyError, IndexError, TypeError) as error:
-            raise RuntimeError("Local LLM returned an invalid response") from error
-        if not answer:
-            raise RuntimeError("Local LLM returned an empty response")
-        return answer
+            return _content(response)
+
+
+def _content(response: httpx.Response) -> str:
+    try:
+        answer = response.json()["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as error:
+        raise RuntimeError("无法识别模型返回的内容") from error
+    if not isinstance(answer, str) or not answer.strip():
+        raise RuntimeError("模型返回了空内容")
+    return answer.strip()

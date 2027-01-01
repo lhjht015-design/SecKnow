@@ -13,6 +13,8 @@ from fastapi.staticfiles import StaticFiles
 
 from secknow.api.graph import router as graph_router
 from secknow.api.routes import router as api_router
+from secknow.api.setup import ModelManager
+from secknow.api.setup import router as setup_router
 from secknow.config import Settings, get_settings
 from secknow.stores.metadata import MetadataStore
 from secknow.worker import Worker
@@ -24,7 +26,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings.ensure_directories()
     if not settings.embedded_worker:
         MetadataStore(settings.database_path).initialize()
-        yield
+        try:
+            yield
+        finally:
+            app.state.models.close()
         return
 
     # A standalone API must also consume the durable queue after a restart.
@@ -35,6 +40,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         worker.request_stop()
+        app.state.models.close()
         await asyncio.to_thread(thread.join)
 
 
@@ -50,6 +56,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/api/openapi.json",
     )
     app.state.settings = configured
+    app.state.models = ModelManager()
     app.state.retrieval_services = {}
     app.state.retrieval_locks = {}
     app.state.retrieval_cache_lock = RLock()
@@ -67,6 +74,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["Content-Type", "Accept"],
     )
     app.include_router(api_router)
+    app.include_router(setup_router)
     app.include_router(graph_router)
     _mount_frontend(app, configured.frontend_dist)
     return app

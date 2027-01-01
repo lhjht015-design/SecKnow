@@ -1,1 +1,0 @@
-flag{cmdinj_fcd0eadcf2}

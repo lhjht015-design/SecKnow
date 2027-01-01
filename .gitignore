@@ -16,9 +16,30 @@ __pycache__/
 book/
 # reference/ 是第三方文献仓库（543 MB）
 reference/
-models/bge-m3/
-models/bge-reranker-v2-m3/
-models/hanlp/
+models/*
+!models/manifest.json
+*.gguf
+*.safetensors
+*.npz
+*.db
+*.sqlite*
+*.joblib
+*.pt
+*.onnx
+*.pdf
+*.docx
+*.env.local
+src/secknow/retrieval/study_notes.json
+experiments/EXP-*/artifacts/
+experiments/EXP-*/attachments/
+experiments/EXP-*/real/
+experiments/EXP-*/lab/
+experiments/EXP-*/pwn/
+experiments/EXP-*/chal/
+experiments/EXP-*/ret2win/
+experiments/EXP-*/rendering/
+experiments/EXP-*/*.jpg
+experiments/EXP-*/*.json
 
 # ---- 运行产物 ----
 data/
@@ -34,3 +55,4 @@ experiments/**/_extracted/
 # ---- 前端 ----
 frontend/node_modules/
 frontend/dist/
+.tools/

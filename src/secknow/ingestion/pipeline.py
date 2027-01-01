@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,8 @@ from secknow.models.bge import BgeM3Encoder
 from secknow.stores.metadata import IndexChangedError, MetadataStore, PreparedDocument
 from secknow.stores.milvus import MilvusStore
 from secknow.stores.neo4j import Neo4jStore
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -152,7 +155,7 @@ class IngestionPipeline:
         sparse = None
         if self.settings.semantic_enabled:
             if not self.encoder.available:
-                warning_list.append("BGE-M3 未安装，跳过语义边与向量写入")
+                LOGGER.info("BGE-M3 未安装，本批次仅建立全文索引和知识图谱")
             else:
                 report_stage("embedding")
                 try:
@@ -206,7 +209,7 @@ class IngestionPipeline:
         vector_warnings: dict[str, str] = {}
         if dense is not None and sparse is not None:
             if not self.milvus.healthy():
-                warning_list.append("Milvus 不可用，跳过向量写入")
+                LOGGER.info("Milvus 未连接，本批次使用本地向量索引")
             else:
                 start = len(base.chunks)
                 for item in batch:
@@ -224,7 +227,7 @@ class IngestionPipeline:
             )
             try:
                 if not neo4j.healthy():
-                    warning_list.append("Neo4j 不可用，保留 NetworkX 图快照")
+                    LOGGER.info("Neo4j 未连接，本批次使用 NetworkX 图快照")
                 else:
                     neo4j.replace_graph(graph.graph, graph_version)
             except Exception as error:
@@ -287,10 +290,8 @@ class IngestionPipeline:
                 return parse_docx(document)
             return self._prefer_unstructured(document, parse_docx)
         if document.format is DocumentFormat.MARKDOWN:
-            if document.relative_path.startswith("uploads/"):
-                # Preserve heading paths, fenced code and indentation in uploaded notes.
-                return parse_markdown(document)
-            return self._prefer_unstructured(document, parse_markdown)
+            # Heading paths and fenced blocks must be identical for drag/drop and book/.
+            return parse_markdown(document)
         if document.format in {DocumentFormat.TEXT, DocumentFormat.PYTHON}:
             return parse_plain(document)
         raise ValueError(f"Unsupported document format: {document.format}")
@@ -303,7 +304,7 @@ class IngestionPipeline:
         try:
             parsed = parse_with_unstructured(document)
             return parsed or fallback(document)
-        except (RuntimeError, OSError, ValueError):
+        except (ImportError, RuntimeError, OSError, ValueError):
             return fallback(document)
 
     def _symbols(

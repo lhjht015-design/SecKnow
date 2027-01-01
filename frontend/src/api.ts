@@ -161,7 +161,11 @@ function decodeAnswer(value: unknown): EvidenceAnswer | null {
   }
 }
 
-function decodeResponse(payload: unknown): SearchResponse {
+export type SearchResult = SearchResponse & {
+  reasoning?: { topics: string[]; terms: string[]; calculation: string; links: string[] }
+}
+
+function decodeResponse(payload: unknown): SearchResult {
   if (!isRecord(payload)) throw new Error('服务返回了无法识别的数据格式。')
   const nested = isRecord(payload.data) ? payload.data : payload
   const hitValue = nested.hits ?? nested.results
@@ -181,6 +185,12 @@ function decodeResponse(payload: unknown): SearchResponse {
     ranking_score_calibrated: nested.ranking_score_calibrated === true,
     warnings: [...new Set([...stringArray(nested.warnings), ...(answer?.warnings ?? [])])],
     answer,
+    reasoning: isRecord(nested.reasoning) ? {
+      topics: stringArray(nested.reasoning.topics),
+      terms: stringArray(nested.reasoning.terms),
+      calculation: stringValue(nested.reasoning.calculation),
+      links: stringArray(nested.reasoning.links),
+    } : undefined,
     generated_answer:
       typeof nested.generated_answer === 'string' ? nested.generated_answer : null,
   }
@@ -471,7 +481,7 @@ function decodeJob(value: unknown): IndexJob {
 export async function searchKnowledge(
   request: SearchRequest,
   signal?: AbortSignal,
-): Promise<SearchResponse> {
+): Promise<SearchResult> {
   const response = await fetch('/api/search', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },

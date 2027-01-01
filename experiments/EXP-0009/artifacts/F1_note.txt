@@ -1,1 +1,0 @@
-flag{file_payload_text}

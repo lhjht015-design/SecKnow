@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 
 import numpy as np
@@ -36,12 +37,32 @@ def settings(tmp_path: Path) -> Settings:
     )
 
 
-def test_catalog_opens_offline_and_has_resolvable_citations(settings: Settings) -> None:
+@pytest.fixture
+def catalog_settings(settings: Settings) -> Settings:
+    rows = [
+        {"title": title, "group": f"test-{i}", "aliases": aliases, "summary": f"fixture {i}",
+         "example": "test", "url": "https://example.org/"}
+        for i, (title, aliases) in enumerate([
+            ("CORS 与预检请求", ["预检请求"]), ("进程与线程的区别", ["进程", "线程"]),
+            ("HTTP 缓存与 ETag", ["ETag"]), ("TCP 的字节流与可靠传输", ["TCP"]),
+        ])
+    ]
+    (settings.data_root / "study_notes.json").write_text(json.dumps(rows), encoding="utf-8")
+    return settings
+
+
+def test_empty_install_has_no_bundled_catalog(settings: Settings) -> None:
+    with TestClient(create_app(settings)) as client:
+        assert client.get("/api/study").json() == {}
+
+
+def test_catalog_opens_offline_and_has_resolvable_citations(catalog_settings: Settings) -> None:
+    settings = catalog_settings
     with TestClient(create_app(settings)) as client:
         catalog = client.get("/api/study").json()
         titles = [title for group in catalog.values() for title in group]
-        assert len(catalog) >= 6
-        assert len(titles) == len(set(titles)) >= 36
+        assert len(catalog) == 4
+        assert len(titles) == len(set(titles)) == 4
         for title in titles:
             body = client.post("/api/search", json={"query": "笔记：" + title}).json()
             assert len(body["hits"]) == 1
@@ -61,8 +82,10 @@ def test_catalog_opens_offline_and_has_resolvable_citations(settings: Settings) 
         ("什么是 tCp？", "TCP 的字节流与可靠传输"),
     ],
 )
-def test_natural_question_and_english_alias(settings: Settings, question: str, title: str) -> None:
-    result = search_library(RetrievalService(settings), question, 1)
+def test_natural_question_and_english_alias(
+    catalog_settings: Settings, question: str, title: str
+) -> None:
+    result = search_library(RetrievalService(catalog_settings), question, 1)
     assert result.query == question
     assert result.hits[0].chunk.citation.title == title
 

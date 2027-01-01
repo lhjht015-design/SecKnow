@@ -1,206 +1,82 @@
 # SecKnow
 
-SecKnow 是一个离线优先的安全知识检索与确定性图推理 Web 平台。它不是“只做检索”的原型：默认不调用生成式大模型，也能通过实体、关键词、章节、代码符号、语义相似边做邻居扩展和受限路径推理；可选的本地 LLM 只负责在证据之后生成带引用的答案。
+在自己的电脑上管理、查询学习资料。把笔记、WP、教材和代码拖进窗口，入库后用关键词、自然语言或整段题干检索。每条结果保留文档位置，便于核对原文。
 
-当前工作区已经包含可运行后端、React 前端、9 本 `book/` 资料 + 1350 篇 CTF 文档的索引、
-固定版本的 BGE-M3 与 bge-reranker 权重。运行时不会联网下载模型，也没有云端回退。
+**仓库不提供个人知识库或模型权重。** 首次启动是空库。没有 GPU、Docker、向量模型或大语言模型，也可以导入、检索和使用自研推理。
 
-## 同学查资料
+## Windows 快速开始
 
-学习目录内置 6 个主题、36 篇中文笔记。每篇附一个例子和参考链接。打开笔记和搜索正文可以离线完成，点击外部参考链接需要联网。
+1. 下载仓库并解压到可写的目录。首次启动需要联网安装依赖。
+2. 双击根目录的 `Start-SecKnow.cmd`。启动器检查 Python 环境、前端依赖和构建产物，启动本机服务并打开浏览器。缺少 uv 或 Node.js 时，会尝试通过 Windows 的 winget 安装，按系统提示确认。
+3. 默认地址为 [http://127.0.0.1:8765](http://127.0.0.1:8765)。已启动时再次双击可打开现有服务。自定义端口以本机配置为准。
+4. 将文件拖到网页中，或进入「知识源」点击上传。等待提示入库完成，点击「去检索」。
 
-| 想做的事 | 在搜索框输入 |
+没有 winget 时，请先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) 和 [Node.js](https://nodejs.org/) 22.12 或更高版本。安装 Python 依赖时使用仓库的 `uv.lock`。如果系统拦截下载的脚本，请先阅读并确认来源。启动出错时请保留终端里的错误信息。
+
+双击 `Stop-SecKnow.cmd` 可以关闭工作台和由它启动的 Edge0。请等待当前入库任务完成。关掉浏览器不会停止本机服务。
+
+## 导入和查找
+
+每批最多 20 个文件，默认每个文件最大 256 MiB。原文件保存在 `book/uploads/`，上传后自动校验、拆分、去重、建索引。相同内容、相同解析类型的文件改名后再传会复用已有记录。手工放进 `book/` 的文件可在「知识源」点击增量索引。
+
+| 输入 | 如何处理 |
 | --- | --- |
-| 用自然语言找资料 | 进程和线程有什么区别？ |
-| 只查指定的书 | 《程序员的自我修养》动态链接 |
-| 查某一本书的开头 | 《汇编语言》 |
-| 只看内置笔记 | 笔记：ETag |
+| PDF | 按页提取，保留页码和原页预览。扫描件需要可用的 OCR 引擎与相应语言包 |
+| DOCX、MD、MARKDOWN | 识别段落、标题和表格，Markdown 保留代码块 |
+| PY | 只读取和解析源码，上传的代码不会运行 |
+| TXT、TEXT、LOG、RST、CSV、TSV、JSON、JSONL、YAML、YML | 按文本检索，结构化导出不会自动转换为数据库 |
+| SQL、JAVA、C、CPP、JS、TS、GO、RS | 作为文本资料导入 |
 
-书名号限定当前已入库的文档标题，可用部分书名。没有匹配时，去掉书名号可扩大范围。普通查询综合原有检索得分、标题、正文短语和关键词覆盖度，合并重复段落并适度分散来源。点击“复制并附出处”可把摘录和定位信息一起复制。
+其他格式请先导出为上述文档或文本。带密码的文件请先在本机处理。对重要扫描件，请打开「知识源」查看需关注的页。资料库较大时，索引和语义向量更新需要时间，可在处理过程中切换页面。
 
-后台接口 `GET /api/study` 列出目录，网页、`POST /api/search` 和命令行 `search` 使用同一套资料检索逻辑。笔记随程序分发，更新后重启后端并重新构建前端即可使用，无需重建原有语料。笔记不参与本地知识图谱。
+在查询框按 Enter 检索，Shift + Enter 换行。可用 `《自己的文档名》关键词` 限定范围。题干最长 4,000 字符。使用完整题干时，系统会尝试区分题干和选项，识别可能考点，再结合实际文档的关键词、实体与章节关联寻找相关段落。
 
-上传同一格式、内容相同的文件时会复用已有文件。上传入口会检查空白、空字符、PDF 结束标记、DOCX 基本结构，并拒绝小型文本文档中整篇仅重复同一行的极端情况。被拒绝时先检查编码、导出格式和内容。写作风格和向量相似度都不会单独导致拒收。
+## 两种推理方式
 
-数值异常的本地向量会在读取时跳过，异常的模型缓存会按需重新计算。以上检查不能鉴定资料的真实性，未识别的错误观点和恶意内容仍可能进入索引。导入同学分享的资料前请确认来源，定期保留可恢复的可信副本。
+- **自研推理**为默认方式。使用全文检索、TF-IDF 和本机知识图谱。对于条件明确的单级分页、无符号整数范围、未压缩图像容量等题型，可显示计算步骤。考点标签属于规则推断，原文证据来自本机资料。缺少条件或遇到不支持的题型时，请核对原文。
+- **LLM 推理**需要先在「运行设置」配置本机模型。启用后还需在查询页选择 LLM 推理。每次只发送问题和有限的证据片段到本机服务。没有匹配证据时跳过生成，模型不可用时保留检索结果。请按证据编号核对回答。
 
-## 仓库结构
+检索方式可独立选择。严格词法模式关闭向量和生成请求，混合检索可使用 BGE-M3，增强检索支持已安装的可选重排器。服务端锁定为 `strict-lexical` 时，网页不能开启 LLM。
 
-```text
-SecKnow/
-├── src/secknow/          # 平台本体：检索、图推理、OCR、存储、API
-├── versions/             # 主体实验/工具版本，每个都是一个可独立运行的单文件
-├── laws/                 # 自己实验总结出的规律（含失败规律）
-├── inspirations/         # 从顶刊顶会借鉴并迁移的思路
-├── experiments/          # 实验配置、结果与报告
-├── paper_assets/         # 论文素材（含原始设计文档抽取文本）
-├── PROJECT_LOG.md        # 总日志：当前状态、关键结论、更新记录
-└── book/ reference/      # 语料与文献（体积大/含版权，.gitignore 排除）
-```
+### BGE-M3 语义检索
 
-> **主体版本用 `.src` 后缀**，运行方式 `python versions/vNNN_xxx.src`。
-> 这不是笔误：本机安全软件会异步删除特定 `.py` 文件，详见 `laws/LAW-0003.md`。
+打开「运行设置」点击「安装 BGE-M3」。确认后安装语义依赖并下载固定版本的 [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3)，需要数 GB 空间。已有模型时可点击「补建向量索引」。此操作会读取本机的活动文档，保留原始资料。首次安装后请重启工作台并选择混合检索。安装进度和错误见 `logs/semantic-setup.log`。
 
-## 已经验证过的事（含反例）
+本机向量索引随全文索引版本保存在 `data/dense/`。Milvus 和 Neo4j 为可选组件。独立运行时优先使用现有本地能力，语义组件不可用时仍可通过词法检索查资料。
 
-- **本地 8B 模型不能可靠地自动解题**：9 道自带 flag 的可执行题只解出 1 道，
-  且 67% 的情况给出**错误但看起来像答案**的 flag。换更大模型不解决——
-  这是架构问题（缺执行反馈闭环），不是容量问题。见 `laws/LAW-0001/0002`、`experiments/EXP-0001`。
-- **必须有一道确定性验证闸门**：回答里的每条命令/payload 都要能在它自己引用的证据里找到，
-  找不到就拒绝输出方案。见 `versions/v003_verified_answer.src`。
-- **向量通道在本语料上没有增量贡献**（A/B 实测），见 `laws/LAW-0008.md`。
-- **SAG2 式词法多跳是有效方向**：`similar_wp` +50%、`vuln_type_hit` +37%；
-  判官用 cross-encoder（判别式、不生成文本），并另有一档**完全不用任何模型**的版本
-  （0.69 秒/题）。见 `versions/v005_sag2_multihop.src`、`inspirations/INS-0001-sag2.md`。
-- **全部方案都不使用生成式 LLM**：有些比赛不支持，这也是本项目的核心约束。
+### Edge0 或其他本机模型
 
-## 12 层实现
+如果已有兼容 OpenAI Chat Completions 的服务，在「运行设置」填入本机的接口地址和模型名，点击「测试连接」，确认后「保存并启用」。测试请求不使用个人资料。仅接受本机回环地址。
 
-| 层 | 实现 |
+本地使用 Edge0 35B 时，先按 [Edge0 官方安装说明](https://github.com/Edge0-AI/Edge0/blob/main/edge0-infer/docs/getting-started.md) 准备 Windows 引擎和已转换的模型目录。
+
+1. 双击 `Configure-Edge0.cmd`，选择可信的 `edge0-infer.exe` 和模型目录里的 `model.json`。无需将大文件复制到项目中。
+2. 在「运行设置」点击「启动并启用 Edge0」。默认使用 CPU，监听 `127.0.0.1:18780`，服务地址为 `http://127.0.0.1:18780/v1`，模型别名为 `edge0`。
+3. 回到查询页选择「LLM 推理」。关闭 LLM 后不再请求生成。重启工作台后，若模型进程没有运行，再点一次启动按钮。
+
+## 本地数据和更新
+
+| 路径 | 用途 |
 | --- | --- |
-| 1. 统一输入 | `DocumentDiscovery` 对 PDF、DOCX、TXT、PY、MD 做扩展名、magic、路径、SHA-256 和版本校验；LlamaIndex 作为统一文档/切片互操作层。 |
-| 2. 结构解析 | Unstructured 解析 DOCX/Markdown；PyMuPDF + 可选 OCR 逐页审计 PDF；Python `ast` 和 `tree-sitter-language-pack` 只解析代码、不执行。 |
-| 3. 语义切片 | LlamaIndex `SentenceSplitter` + BGE 相邻句余弦相似度；模型不可用时确定性降级为规则分句和重叠窗口。 |
-| 4. 向量表示 | 固定版本 BAAI BGE-M3 同时输出 1024 维 dense 与 lexical sparse 权重，按模型指纹缓存。 |
-| 5. 存储 | SQLite 保存版本、块、引用、FTS5 和作业；Milvus 保存 HNSW dense 与 sparse inverted index。 |
-| 6. 图构建 | 安全领域规则 NER（CVE/CWE/CAPEC/ATT&CK/寄存器/函数等）+ 词典 + TF-IDF/TextRank + 章节/相邻/代码关系 + embedding 相似边；NetworkX 为本地权威快照，Neo4j 为可选镜像。 |
-| 7. 基础查询 | SQLite FTS5、TF-IDF、BGE dense、BGE sparse 四类信号。 |
-| 8. 混合查询 | Milvus `WeightedRanker` 先融合 dense/sparse；平台再以 `0.78 × 归一化加权 RRF + 0.22 × 加权通道覆盖度` 融合词法与向量召回。 |
-| 9. 图扩展 | 从混合 Top-K 出发，按边权、实体 IDF、置信度和每跳 `0.68` 衰减做受限邻居/路径/跨文档实体扩展；默认 2 跳、160 节点。 |
-| 10. 重排 | bge-reranker-v2-m3；最终分数为 `0.72 × sigmoid(reranker) + 0.28 × 原融合分`，失败时保持确定性融合排序。 |
-| 11. 重组 | 内容哈希与字符 n-gram 去重、MMR 多样化、层次聚类，再按来源、图距离、页/行、原章节顺序重排。 |
-| 12. 输出 | FastAPI 返回结构化证据、引用、通道分、图路径和告警；React 页面按主题簇渲染，支持原 PDF 页预览与查询子图。 |
+| `book/` | 自备教材、笔记、WP、上传文件和预览资源 |
+| `data/` | 元数据、索引、缓存和本机服务配置 |
+| `models/` | 模型文件，仓库仅保留清单 |
+| `runtime/` | 可选运行时和 Edge0 文件路径 |
+| `.env` | 可选个人配置。默认无需创建，示例使用相对路径 |
 
-没有人工相关性标注时，在线系统不会把“通道覆盖度”冒充真实召回率。准备 JSONL 标注集后，可用 `secknow evaluate` 计算真实 Precision@K、Recall@K、MRR 和 nDCG@K。
+升级前先停服务并备份上述目录。请勿将资料、向量文件、个人配置或第三方附件提交到 Git。历史实验报告可作方法参考，原始实验附件和运行结果由使用者在本机保管。请只导入自己有权使用的内容。
 
-## 快速启动（Windows）
+以前使用内置笔记的用户，可以在更新前将 `src/secknow/retrieval/study_notes.json` 备份到 `data/study_notes.json`，个人目录存在时会自动显示。新安装直接拖入自己的文件即可。
+
+## 开发与验证
+
+前端使用 React 和 Vite，后端使用 FastAPI、SQLite FTS5 与 NetworkX。默认内置索引工作线程。若另行运行 `python -m secknow.worker`，请为 API 设置 `SECKNOW_EMBEDDED_WORKER=false`。
 
 ```powershell
-Set-Location D:\SecKnow
-powershell -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1 -Profile competition
-powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1 -Mode competition
+.\scripts\bootstrap.ps1 -Profile strict-lexical
+.\.venv\Scripts\python.exe -m pytest tests/unit/test_workspace.py tests/unit/test_document_upload.py
+npm.cmd --prefix frontend run lint
+npm.cmd --prefix frontend run build
 ```
 
-浏览器访问 <http://127.0.0.1:8765>。停止服务：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\stop.ps1
-```
-
-`bootstrap.ps1` 使用 uv 把 Python 3.11.15 安装到项目内的 `.uv-python/`，不会再依赖易失效的用户目录解释器。它会按 profile 安装锁定依赖并构建前端。
-
-### Milvus 与 Neo4j
-
-`competition`、`enhanced`、`llm` 模式会通过 `infra/compose.yml` 启动 Milvus 2.6、etcd、MinIO 和 Neo4j。没有 Docker 时，`competition` 会继续使用 SQLite/TF-IDF/NetworkX；`enhanced` 与 `llm` 会明确报错，不会伪装成完整模式。
-
-检查真实能力：
-
-```powershell
-.\.venv\Scripts\python.exe -m secknow.cli doctor
-```
-
-Web 的“运行设置”页也显示解析器、BGE、reranker、OCR、Milvus/Neo4j 驱动和本地图是否真正就绪。
-
-## 模型与完全离线运行
-
-模型下载只允许显式执行，脚本固定到不可变 commit，并生成 `REVISION` 与 `SHA256SUMS`：
-
-```powershell
-$env:HF_HUB_DISABLE_XET = "1"
-.\.venv\Scripts\python.exe .\scripts\download_models.py all --endpoint https://hf-mirror.com
-```
-
-当前固定版本：
-
-- BGE-M3：`5617a9f61b028005a4858fdac845db406aefb181`
-- bge-reranker-v2-m3：`953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e`
-
-运行时只读取 `models/`，不访问 Hugging Face。`transformers` 被限制在 4.x，因为 FlagEmbedding 1.x 使用了 Transformers 5 已移除的 tokenizer API。
-
-## 文档导入与索引
-
-“知识源”页面支持一次上传最多 20 个 PDF、DOCX、TXT、PY 或 MD。后端执行：
-
-- 文件名清理、目录穿越阻断、大小上限和 PDF/DOCX magic 校验；
-- 流式 SHA-256、内容寻址保存和重复上传复用；
-- 一个批量持久作业交给 worker，浏览器断开不影响索引；
-- 原始文档、版本哈希、页码/行号、章节和边界框引用保持可追溯。
-
-也可使用命令行：
-
-```powershell
-.\.venv\Scripts\python.exe -m secknow.cli ingest .
-.\.venv\Scripts\python.exe -m secknow.cli search "ROP 链如何构造" --mode competition
-```
-
-`ingest .` 会先解析所有通过格式检查的文件，再统一构建一次 TF-IDF 索引和知识图谱。
-如果某份文档解析失败，命令会停止，原有索引仍可使用。只更新单份文档时，可以把 `.` 换成语料目录下的相对文件路径。
-
-后台任务会跳过解析失败的文档，在任务详情中记录错误，继续处理其他文件。
-每累计 64 份文档或达到 2,000 个文本块就提交一批，单份文档不会拆到两批。
-每批的文档、全文索引和本地索引版本在同一个 SQLite 事务中生效。某批提交失败时，已提交的批次仍然可查。
-启用 Milvus 或 Neo4j 后，后台会在本地提交成功后同步，外部服务不可用时会记录告警。
-
-## OCR 与扫描件
-
-9 本 PDF 已全部入库。其中 4 本是纯扫描件（《加密与解密 第4版》《IDA Pro 权威指南》
-《汇编语言 第4版》《程序员的自我修养》），现已通过 **RapidOCR（ONNXRuntime）** 完成中文识别。
-
-默认 OCR 后端是 `rapidocr`：纯 pip 安装、权重随包分发、完全离线，**不需要任何外部可执行文件**。
-Tesseract 仍作为可选后备存在，但不是必需的。
-
-```dotenv
-# auto = 优先 RapidOCR，退回 Tesseract；也可显式写 rapidocr / tesseract / none
-SECKNOW_OCR_BACKEND=auto
-SECKNOW_OCR_LANGUAGES=chi_sim+eng
-```
-
-实测：约 3.2 秒/页，平均置信度 0.99，能正确提取中文正文与汇编助记符
-（仅有少量字形噪声，如 `MOV`→`MOU`，不影响检索）。
-
-## 检索质量的实测数据
-
-用 1156 篇 meta WP 的 `tags` 作真值、查询只用题面信息（不含答案字段）做自动评分：
-
-| 指标 | 值 |
-| --- | --- |
-| `tag_recall@8` | 0.59（含题目自身文件） |
-| Top-K 命中位中 meta WP 占比 | 83% |
-| 平均每题命中相关 WP 数 | 5.0 / 8，无一题为 0 |
-| 单次检索耗时 | 约 3.8 秒（GPU） |
-
-评测脚本见 `versions/v004_retrieval_bench.src`，结果见 `experiments/EXP-0003/`。
-**注意**：必须区分「含自身文件」与「排除自身文件」两个口径，否则指标会被自我泄漏抬高
-（见 `laws/LAW-0009.md`）。
-
-## 向量检索是可选的
-
-`dense` 向量通道在本项目的语料上经 A/B 验证**没有增量贡献**（`laws/LAW-0008.md`）。
-Milvus 不可用时，平台会退到本机 `data/dense/<version>.npz` 的精确余弦检索；
-即使完全没有向量，FTS5（jieba 中文分词）+ TF-IDF + 图扩展 + cross-encoder 重排仍然可用。
-
-## 评测与质量检查
-
-标注文件每行格式：
-
-```json
-{"query":"ROP 链是什么？","relevant_chunk_ids":["chunk:..."]}
-```
-
-执行：
-
-```powershell
-.\.venv\Scripts\python.exe -m secknow.cli evaluate eval\gold.jsonl --top-k 10 --mode competition
-powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1
-npm --prefix frontend run lint
-npm --prefix frontend run build
-```
-
-## 运行模式
-
-- `strict-lexical`：FTS5 + TF-IDF + NetworkX 图推理，不加载 Torch。
-- `competition`：允许 BGE/Milvus，禁用生成式模型；组件不可用时带告警降级。
-- `enhanced`：要求完整向量/图基础设施并启用 reranker，不生成答案。
-- `llm`：在增强检索之后调用显式配置的本地/私有 OpenAI 兼容端点；默认关闭，拒绝公网端点。
-
-所有模式均保留证据引用。生成式模型不是推理链路的必需组件。
+API 文档位于 [本机接口文档](http://127.0.0.1:8765/api/docs)。工作台面向个人电脑，默认只在本机监听。

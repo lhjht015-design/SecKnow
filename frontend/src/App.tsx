@@ -24,7 +24,7 @@ import {
   Upload,
   X,
 } from 'lucide-react'
-import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { type FormEvent, type ReactNode, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import {
   enqueueIndex,
   fetchChunk,
@@ -38,6 +38,9 @@ import {
   searchKnowledge,
   uploadDocuments,
 } from './api'
+import ModelSetup from './components/ModelSetup'
+import type { SearchResult as SearchResponse } from './api'
+import './styles/workspace.css'
 import { ChainView } from './components/ChainView'
 import type {
   Citation,
@@ -49,7 +52,6 @@ import type {
   IndexJob,
   RuntimeMode,
   SearchHit,
-  SearchResponse,
   ViewId,
 } from './types'
 
@@ -64,21 +66,21 @@ const MODE_DETAILS: Record<
     icon: FileSearch,
   },
   competition: {
-    label: '竞赛模式',
-    compact: 'Competition',
-    description: 'BGE-M3 检索可用，禁用生成式模型；不可用时自动退化到词法检索。',
+    label: '混合检索',
+    compact: 'Hybrid',
+    description: '本机 BGE-M3 可用时加入语义检索，缺少模型时使用词法检索。',
     icon: ShieldCheck,
   },
   enhanced: {
     label: '增强检索',
     compact: 'Enhanced',
-    description: '混合向量检索、知识图谱扩展与可选重排，不生成答案。',
+    description: '混合召回与可选重排。',
     icon: Network,
   },
   llm: {
-    label: 'Phi-4 辅助',
+    label: 'LLM 辅助',
     compact: 'Local LLM',
-    description: '在增强检索后请求显式配置的本地 Phi-4；无云端回退。',
+    description: '在增强检索后请求显式配置的本地 LLM；无云端回退。',
     icon: Sparkles,
   },
 }
@@ -152,13 +154,15 @@ function formatScore(score: number): string {
 }
 
 function App() {
+  const [incoming, setIncoming] = useState<File[] | null>(null)
+  const [dragging, setDragging] = useState(false)
   const [view, setView] = useState<ViewId>('search')
   const [query, setQuery] = useState('')
   const [mode, setMode] = useState<RuntimeMode>('strict-lexical')
   const [serverMode, setServerMode] = useState<RuntimeMode>('strict-lexical')
   const [generativeAvailable, setGenerativeAvailable] = useState(false)
   const [capabilities, setCapabilities] = useState<Record<string, boolean>>({})
-  const [phiEnabled, setPhiEnabled] = useState(false)
+  const [llmEnabled, setLlmEnabled] = useState(false)
   const [topK, setTopK] = useState(12)
   const [response, setResponse] = useState<SearchResponse | null>(null)
   const [loading, setLoading] = useState(false)
@@ -173,16 +177,16 @@ function App() {
     void fetchRuntimeConfig(controller.signal)
       .then((config) => {
         setServerMode(config.mode)
-        setMode(config.mode)
+        setMode(config.mode === 'llm' ? 'enhanced' : 'strict-lexical')
         setGenerativeAvailable(config.generative_enabled)
         setCapabilities(config.capabilities)
-        if (!config.generative_enabled) setPhiEnabled(false)
+        if (!config.generative_enabled) setLlmEnabled(false)
       })
       .catch(() => {
         setServerMode('strict-lexical')
         setMode('strict-lexical')
         setGenerativeAvailable(false)
-        setPhiEnabled(false)
+        setLlmEnabled(false)
       })
     return () => controller.abort()
   }, [])
@@ -200,7 +204,7 @@ function App() {
     controllerRef.current = controller
     try {
       const result = await searchKnowledge(
-        { query: nextQuery, mode, top_k: topK, use_llm: phiEnabled },
+        { query: nextQuery, mode, top_k: topK, use_llm: llmEnabled },
         controller.signal,
       )
       setResponse(result)
@@ -216,11 +220,27 @@ function App() {
   const switchMode = (nextMode: RuntimeMode) => {
     if (MODE_CAPABILITY[nextMode] > MODE_CAPABILITY[serverMode]) return
     setMode(nextMode)
-    if (nextMode !== 'llm') setPhiEnabled(false)
+    if (nextMode === 'strict-lexical') setLlmEnabled(false)
   }
 
   return (
-    <div className="app-shell">
+    <div className="app-shell"
+      onDragOver={e => {
+        if (!Array.from(e.dataTransfer.types).includes('Files')) return
+        e.preventDefault()
+        e.dataTransfer.dropEffect = 'copy'
+        setDragging(true)
+      }}
+      onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false) }}
+      onDrop={e => {
+        setDragging(false)
+        const files = Array.from(e.dataTransfer.files)
+        if (!files.length) return
+        e.preventDefault()
+        setIncoming(files)
+        setView('sources')
+      }}>
+      {dragging && <div className="drop-cover"><div><Upload size={30} />松开即可导入本地知识库</div></div>}
       <a className="skip-link" href="#main-content">
         跳到主要内容
       </a>
@@ -280,22 +300,21 @@ function App() {
           </div>
           <div className="topbar-actions">
             <div className="mode-pill" title={MODE_DETAILS[mode].description}>
-              <span className={mode === 'llm' && phiEnabled ? 'mode-dot llm' : 'mode-dot'} />
+              <span className={llmEnabled ? 'mode-dot llm' : 'mode-dot'} />
               {MODE_DETAILS[mode].label}
             </div>
             <button
-              className={phiEnabled ? 'model-button enabled' : 'model-button'}
+              className={llmEnabled ? 'model-button enabled' : 'model-button'}
               type="button"
-              aria-pressed={phiEnabled}
-              disabled={!generativeAvailable}
+              aria-pressed={llmEnabled}
               onClick={() => {
-                if (!generativeAvailable) return
-                setPhiEnabled((current) => !current)
-                if (!phiEnabled) switchMode('llm')
+                if (!generativeAvailable) { setView('settings'); return }
+                if (!llmEnabled && mode === 'strict-lexical') switchMode('competition')
+                setLlmEnabled(!llmEnabled)
               }}
             >
               <Cpu size={16} />
-              Phi-4 {phiEnabled ? '已挂载' : '未挂载'}
+              {llmEnabled ? 'LLM 推理' : generativeAvailable ? '自研推理' : '配置模型'}
             </button>
           </div>
         </header>
@@ -314,8 +333,8 @@ function App() {
               setMode={switchMode}
               serverMode={serverMode}
               generativeAvailable={generativeAvailable}
-              phiEnabled={phiEnabled}
-              setPhiEnabled={setPhiEnabled}
+              llmEnabled={llmEnabled}
+              setLlmEnabled={setLlmEnabled}
               loading={loading}
               error={error}
               response={response}
@@ -324,15 +343,16 @@ function App() {
             />
           )}
           {view === 'chain' && <ChainView />}
-          {view === 'sources' && <SourcesView onSearch={() => setView('search')} />}
+          {view === 'sources' && <SourcesView incoming={incoming} consumed={() => setIncoming(null)} onSearch={() => setView('search')} />}
           {view === 'settings' && (
             <SettingsView
               mode={mode}
               setMode={switchMode}
               serverMode={serverMode}
-              generativeAvailable={generativeAvailable}
-              phiEnabled={phiEnabled}
-              setPhiEnabled={setPhiEnabled}
+              onReady={active => {
+                setGenerativeAvailable(active)
+                if (!active) setLlmEnabled(false)
+              }}
               topK={topK}
               setTopK={setTopK}
               capabilities={capabilities}
@@ -352,8 +372,8 @@ interface SearchViewProps {
   setMode: (value: RuntimeMode) => void
   serverMode: RuntimeMode
   generativeAvailable: boolean
-  phiEnabled: boolean
-  setPhiEnabled: (value: boolean) => void
+  llmEnabled: boolean
+  setLlmEnabled: (value: boolean) => void
   loading: boolean
   error: string | null
   response: SearchResponse | null
@@ -369,8 +389,8 @@ function SearchView({
   setMode,
   serverMode,
   generativeAvailable,
-  phiEnabled,
-  setPhiEnabled,
+  llmEnabled,
+  setLlmEnabled,
   loading,
   error,
   response,
@@ -400,7 +420,7 @@ function SearchView({
           查概念，<em>读原文。</em>
         </h1>
         <p>
-          直接提问，或用《书名》加关键词查找指定教材中的段落。
+          粘贴题目查考点，或用《书名》限定资料。也可直接把文件拖到窗口中。
         </p>
 
         <form className="search-form" onSubmit={(event) => void onSearch(event)}>
@@ -409,11 +429,19 @@ function SearchView({
           </label>
           <div className="search-box">
             <Search className="search-leading" size={22} aria-hidden="true" />
-            <input
+            <textarea
               id="knowledge-query"
+              rows={1}
+              maxLength={4000}
+              onKeyDown={event => {
+                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault()
+                  event.currentTarget.form?.requestSubmit()
+                }
+              }}
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="搜索概念、英文缩写或教材原文…"
+              placeholder="输入关键词或粘贴题干，Shift + Enter 换行…"
               autoComplete="off"
               spellCheck={false}
               disabled={loading}
@@ -442,7 +470,7 @@ function SearchView({
                 onChange={(event) => setMode(event.target.value as RuntimeMode)}
                 disabled={loading}
               >
-                {(Object.keys(MODE_DETAILS) as RuntimeMode[]).map((value) => (
+                {(Object.keys(MODE_DETAILS) as RuntimeMode[]).filter(value => value !== 'llm').map((value) => (
                   <option
                     value={value}
                     key={value}
@@ -454,25 +482,18 @@ function SearchView({
               </select>
             </label>
             <span className="option-divider" />
-            <label className="compact-toggle">
-              <input
-                type="checkbox"
-                checked={phiEnabled}
-                onChange={(event) => {
-                  if (!generativeAvailable) return
-                  setPhiEnabled(event.target.checked)
-                  if (event.target.checked) setMode('llm')
-                }}
-                disabled={loading || !generativeAvailable}
-              />
-              <span className="toggle-track" aria-hidden="true">
-                <span />
-              </span>
-              <span>使用本地 Phi-4</span>
+            <label>
+              <span>推理方式</span>
+              <select value={llmEnabled ? 'llm' : 'local'} disabled={loading} onChange={e => {
+                const llm = e.target.value === 'llm'
+                if (llm && mode === 'strict-lexical') setMode('competition')
+                setLlmEnabled(llm)
+              }}>
+                <option value="local">自研推理</option>
+                <option value="llm" disabled={!generativeAvailable}>LLM 推理{generativeAvailable ? '' : '（待配置）'}</option>
+              </select>
             </label>
-            <span className="safe-label">
-              <LockKeyhole size={13} /> 默认关闭
-            </span>
+            <span className="safe-label"><LockKeyhole size={13} /> 本机处理</span>
           </div>
         </form>
 
@@ -515,7 +536,7 @@ function SearchView({
       )}
       {hasResults && !loading && (
         <button className="study-return" type="button" onClick={onClear}>
-          <BookOpen size={14} /> 返回学习目录
+          <BookOpen size={14} /> 返回查询
         </button>
       )}
       {loading && <SearchProgress query={lastQuery} mode={mode} />}
@@ -593,6 +614,14 @@ function Results({ response }: { response: SearchResponse }) {
         </dl>
       </div>
 
+      {response.reasoning && <article className="inference">
+        <h3><Network size={17} />{response.reasoning.topics.length ? '可能考点' : '检索线索'}</h3>
+        <div className="clue-list">
+          {(response.reasoning.topics.length ? response.reasoning.topics : response.reasoning.terms).map(t => <span key={t}>{t}</span>)}
+        </div>
+        {response.reasoning.calculation && <p><b>计算过程 </b>{response.reasoning.calculation}</p>}
+        {response.reasoning.links.map(link => <small key={link}>{link}</small>)}
+      </article>}
       <div className="table-view-control" role="group" aria-label="表格显示方式">
         <span>表格显示</span>
         {([
@@ -622,10 +651,15 @@ function Results({ response }: { response: SearchResponse }) {
       {generatedText && (
         <article className="generated-card">
           <div className="generated-heading">
-            <span><Sparkles size={16} /> 本地 Phi-4 辅助整理</span>
-            <small>请依据下方引用核验</small>
+            <span><Sparkles size={16} /> 本地 LLM 推理</span>
+            <small>证据编号按下方来源列出</small>
           </div>
           <p>{generatedText}</p>
+          <div className="answer-citations">
+            {evidenceItems.slice(0, 5).map((item,i) => (
+              <span key={item.evidence_id}>[E{i+1}] {item.citation.title} · {formatLocation(item.citation)}</span>
+            ))}
+          </div>
         </article>
       )}
 
@@ -1255,7 +1289,10 @@ function importFeedback(job: IndexJob | null, pollError: boolean, searchable: bo
     case 'failed': return '入库失败，请检查文件。'
     case 'queued': return '任务已排队，等待处理。'
     case 'running': return importStages[job.stage ?? ''] ?? '正在解析文档…'
-    case 'succeeded': return job.error ? '部分文件已入库，其余文件处理失败。' : '入库完成，可以检索了。'
+    case 'succeeded':
+      if (job.error) return '部分文件已入库，其余文件处理失败。'
+      if (job.stage?.startsWith('completed-with-')) return '已入库，部分内容或索引需要检查。请查看文档质量记录。'
+      return '入库完成，可以检索了。'
     default: return searchable ? '所选文件已在知识库中。' : ''
   }
 }
@@ -1269,7 +1306,9 @@ function rememberJob(id: string | null) {
   }
 }
 
-function SourcesView({ onSearch }: { onSearch: () => void }) {
+function SourcesView({ onSearch, incoming, consumed }: {
+  onSearch: () => void; incoming: File[] | null; consumed: () => void
+}) {
   const [sources, setSources] = useState<GovernedSource[]>([])
   const [documents, setDocuments] = useState<DocumentSummary[]>([])
   const [selectedDocumentId, setSelectedDocumentId] = useState('')
@@ -1391,9 +1430,7 @@ function SourcesView({ onSearch }: { onSearch: () => void }) {
       setError(reason instanceof Error ? reason.message : '索引作业创建失败。')
     }
   }
-  const onUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const selected = Array.from(event.target.files ?? [])
-    event.target.value = ''
+  const onUpload = async (selected: File[]) => {
     if (!selected.length) return
     setUploading(true)
     setDuplicates(0)
@@ -1415,6 +1452,19 @@ function SourcesView({ onSearch }: { onSearch: () => void }) {
       setUploading(false)
     }
   }
+  const receiveFiles = useEffectEvent((files: File[]) => {
+    consumed()
+    if (uploading || (job && ['queued', 'running'].includes(job.status) && !pollError)) {
+      setError('请等待上次入库结束，再拖入下一批文件。')
+      return
+    }
+    void onUpload(files)
+  })
+  useEffect(() => {
+    if (!incoming) return
+    const timer = window.setTimeout(() => receiveFiles(incoming), 0)
+    return () => window.clearTimeout(timer)
+  }, [incoming])
   const defaultSources = sources.filter((source) => source.risk_state === 'default')
   const activeDocumentCount = documents.filter((document) => document.active).length
   const quarantinedSources = sources.filter((source) => source.risk_state === 'quarantine')
@@ -1441,17 +1491,20 @@ function SourcesView({ onSearch }: { onSearch: () => void }) {
             <span className="source-state local"><span /> LOCAL CORPUS</span>
           </header>
           <h2>本地安全资料库</h2>
-          <p>上传 PDF、DOCX、MD、PY、TXT 或 TEXT，系统会自动解析、去重并建立索引。</p>
+          <p>支持 PDF、DOCX、Markdown、源码、日志与数据文本。每批最多 20 份，自动拆分、去重和索引。</p>
           <ul>
             <li><Check size={14} /> 已索引 {activeDocumentCount} 份文档，共 {documents.length} 份</li>
             <li><Check size={14} /> Python AST 只解析、不执行</li>
             <li><Check size={14} /> 原始文件始终保留版本哈希</li>
           </ul>
           <div className="source-actions">
-            <label className="source-action" aria-label="上传本地文档">
+            <label className="source-action drop-label" aria-label="上传本地文档">
               {uploading || indexing ? <LoaderCircle size={14} className="spin" /> : <Upload size={14} />}
-              {uploading ? '上传中…' : indexing ? '正在入库…' : '上传文档'}
-              <input type="file" multiple accept=".pdf,.docx,.txt,.text,.py,.md,.markdown" onChange={onUpload} disabled={uploading || Boolean(indexing)} />
+              {uploading ? '上传中…' : indexing ? '正在入库…' : '拖入文件或点击上传文档'}
+              <input type="file" multiple accept=".pdf,.docx,.txt,.text,.py,.md,.markdown,.json,.jsonl,.csv,.tsv,.log,.yaml,.yml,.rst,.sql,.c,.cpp,.java,.js,.ts,.go,.rs" onChange={e => {
+                void onUpload(Array.from(e.target.files ?? []))
+                e.target.value = ''
+              }} disabled={uploading || Boolean(indexing)} />
             </label>
             <button className="source-action secondary" type="button" onClick={startIndex} disabled={Boolean(indexing) || uploading}>
               <Database size={14} />开始增量索引
@@ -1622,9 +1675,7 @@ interface SettingsViewProps {
   mode: RuntimeMode
   setMode: (value: RuntimeMode) => void
   serverMode: RuntimeMode
-  generativeAvailable: boolean
-  phiEnabled: boolean
-  setPhiEnabled: (value: boolean) => void
+  onReady: (active: boolean) => void
   topK: number
   setTopK: (value: number) => void
   capabilities: Record<string, boolean>
@@ -1634,9 +1685,7 @@ function SettingsView({
   mode,
   setMode,
   serverMode,
-  generativeAvailable,
-  phiEnabled,
-  setPhiEnabled,
+  onReady,
   topK,
   setTopK,
   capabilities,
@@ -1647,7 +1696,7 @@ function SettingsView({
         <div>
           <span className="page-kicker">RUNTIME POLICY</span>
           <h1>运行设置</h1>
-          <p>本页设置仅影响当前浏览器会话中的搜索请求，不会安装、下载或卸载模型。</p>
+          <p>检索方式可随时切换。模型只在你点击安装后下载，配置保存在本机。</p>
         </div>
       </section>
 
@@ -1657,7 +1706,7 @@ function SettingsView({
           <span className="required-label">当前：{MODE_DETAILS[mode].label}</span>
         </div>
         <div className="mode-grid">
-          {(Object.keys(MODE_DETAILS) as RuntimeMode[]).map((value) => {
+          {(Object.keys(MODE_DETAILS) as RuntimeMode[]).filter(value => value !== 'llm').map((value) => {
             const detail = MODE_DETAILS[value]
             const Icon = detail.icon
             const selected = mode === value
@@ -1702,39 +1751,7 @@ function SettingsView({
         </div>
       </section>
 
-      <section className="settings-section model-settings" aria-labelledby="local-model-title">
-        <div className="settings-section-heading">
-          <div><h2 id="local-model-title">本地生成模型</h2><p>Phi-4 是外部可挂载能力，不属于 SecKnow 必需组件。</p></div>
-          <span className={phiEnabled ? 'state-badge on' : 'state-badge'}>
-            <span /> {phiEnabled ? '当前请求启用' : '默认关闭'}
-          </span>
-        </div>
-        <div className="model-control">
-          <div className="model-identity">
-            <span className="model-glyph"><Cpu size={25} /></span>
-            <div><strong>Phi-4 · 本地 OpenAI 兼容端点</strong><small>由后端配置端点与模型文件；前端不接入模型 SDK。</small></div>
-          </div>
-          <label className="large-toggle">
-            <input
-              type="checkbox"
-              checked={phiEnabled}
-              disabled={!generativeAvailable}
-              onChange={(event) => {
-                if (!generativeAvailable) return
-                setPhiEnabled(event.target.checked)
-                if (event.target.checked) setMode('llm')
-              }}
-            />
-            <span className="toggle-track" aria-hidden="true"><span /></span>
-            <span>{phiEnabled ? '允许本次会话请求生成' : '禁止生成式请求'}</span>
-          </label>
-        </div>
-        <div className="boundary-list">
-          <span><CircleCheck size={15} /> 关闭时搜索不发送生成请求</span>
-          <span><CircleCheck size={15} /> 仅允许后端配置的本地/私有地址</span>
-          <span><CircleCheck size={15} /> 服务不可用时不回退到云端</span>
-        </div>
-      </section>
+      <ModelSetup strict={serverMode === 'strict-lexical'} onReady={onReady} />
 
       <section className="settings-section retrieval-settings" aria-labelledby="result-count-title">
         <div className="settings-section-heading">
@@ -1758,7 +1775,7 @@ function SettingsView({
 
       <aside className="competition-callout">
         <span><TerminalSquare size={20} /></span>
-        <div><strong>比赛前检查</strong><p>切换到“严格词法”或“竞赛模式”，确认 Phi-4 显示为关闭，并遵守赛事对嵌入模型的具体定义。</p></div>
+        <div><strong>比赛前检查</strong><p>切换到“严格词法”或“竞赛模式”，确认 当前使用自研推理，并遵守赛事对嵌入模型的具体定义。</p></div>
       </aside>
     </div>
   )

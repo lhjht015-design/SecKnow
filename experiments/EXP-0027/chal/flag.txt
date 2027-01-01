@@ -1,1 +1,0 @@
-flag{binary_3c8e012112}

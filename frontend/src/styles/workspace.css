@@ -1,0 +1,28 @@
+.search-box:has(textarea) { min-height: 62px; height: auto; }
+.search-box textarea { resize: vertical; field-sizing: content; font: inherit; font-size: 15px; line-height: 1.6; min-height: 26px; max-height: 220px; padding: 0; }
+.drop-cover { position: fixed; inset: 0; display: grid; place-items: center; z-index: 100; pointer-events: none; background: #102d3866; }
+.drop-cover > div { display: grid; justify-items: center; gap: 16px; color: #196963; background: #f1fbf9; padding: 48px 32px; border: 2px dashed #359891; border-radius: 16px; font-weight: 650; }
+.source-actions .drop-label { padding: 18px 8px; border-style: dashed; font-size: 12px; }
+.setup-panel h2, .inference h3 { color: #213c45; font-size: 16px; margin: 0; }
+.setup-panel p, .inference p { color: #4d6874; font-size: 13px; line-height: 1.75; margin: 8px 0 12px; }
+.setup-panel .setup-field { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; font-size: 14px; margin-top: 20px; padding-top: 20px; border-top: 1px solid #e1eaea; }
+.setup-field span, .setup-panel [role=status] { color: #206d68; font-size: 12px; }
+.setup-panel [role=alert] { color: #9d3829; }
+.setup-buttons, .setup-panel button, .inference h3, .clue-list { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.setup-panel button { border: 1px solid #bfd8d8; background: #eff8f7; color: #1d6964; padding: 10px 15px; border-radius: 8px; font-size: 13px; cursor: pointer; }
+.setup-panel button:hover:enabled { background: #dcefeb; }
+.setup-panel button:disabled { cursor: wait; opacity: .65; }
+.setup-inputs { display: grid; grid-template-columns: 2fr 1fr; gap: 15px; padding: 0; margin: 20px 0; border: none; min-width: 0; }
+.setup-inputs label { font-size: 12px; color: #415d68; min-width: 0; }
+.setup-inputs input { font-size: 14px; background: white; margin-top: 6px; border-radius: 7px; width: 100%; padding: 11px; border: 1px solid #cfdcde; }
+.inference { border-left: 3px solid #3c9690; background: #f2f8f8; border-radius: 5px 10px 10px 5px; padding: 16px 20px; margin: 16px 0; }
+.clue-list { margin-top: 10px; }
+.clue-list span { font-size: 13px; font-weight: 600; color: #19605d; overflow-wrap: anywhere; }
+.clue-list span + span::before { content: '·'; margin-right: 8px; }
+.inference small, .answer-citations span { display: block; line-height: 1.8; font-size: 12px; color: #536d75; overflow-wrap: anywhere; }
+.answer-citations { margin-top: 14px; }
+@media (max-width: 640px) {
+  .setup-inputs { grid-template-columns: 1fr; }
+  .search-options { flex-wrap: wrap; height: auto; row-gap: 12px; }
+  .search-options .safe-label { display: none; }
+}
